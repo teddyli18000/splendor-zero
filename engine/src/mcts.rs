@@ -14,6 +14,27 @@ pub enum Mode {
     Puct,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Config {
+    pub c_visit: f32,
+    pub c_scale: f32,
+    pub q_norm: bool,
+    pub max_considered: usize,
+    pub gumbel_scale: f32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            c_visit: 50.0,
+            c_scale: 0.5,
+            q_norm: false,
+            max_considered: 16,
+            gumbel_scale: 1.0,
+        }
+    }
+}
+
 struct Edge {
     action: u8,
     logit: f32,
@@ -59,7 +80,7 @@ impl Node {
         }
     }
 
-    fn improved_logits(&self) -> Vec<f32> {
+    fn improved_logits(&self, config: Config) -> Vec<f32> {
         let n: u32 = self.edges.iter().map(|e| e.visits).sum();
         let max_n = self.edges.iter().map(|e| e.visits).max().unwrap_or(0);
         let mut weighted_q = 0.0;
@@ -75,23 +96,21 @@ impl Node {
         } else {
             self.value
         };
-        self.edges
-            .iter()
-            .map(|e| {
-                let q = if e.visits > 0 {
-                    e.sum / e.visits as f32
-                } else {
-                    mixed
-                };
-                e.logit + (50.0 + max_n as f32) * 0.1 * q
-            })
-            .collect()
+        let qs: Vec<_> = self.edges.iter().map(|e| {
+            if e.visits > 0 { e.sum / e.visits as f32 } else { mixed }
+        }).collect();
+        let min = qs.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = qs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        self.edges.iter().zip(qs).map(|(e, q)| {
+            let q = if config.q_norm { (q - min) / (max - min).max(0.05) } else { q };
+            e.logit + (config.c_visit + max_n as f32) * config.c_scale * q
+        }).collect()
     }
 
-    fn select(&self, mode: Mode) -> usize {
+    fn select(&self, mode: Mode, config: Config) -> usize {
         let n: u32 = self.edges.iter().map(|e| e.visits).sum();
         let scores: Vec<_> = if mode == Mode::Gumbel {
-            softmax(&self.improved_logits())
+            softmax(&self.improved_logits(config))
                 .into_iter()
                 .zip(&self.edges)
                 .map(|(p, e)| p - e.visits as f32 / (1 + n) as f32)
@@ -120,28 +139,30 @@ struct Halving {
     candidates: Vec<usize>,
     queue: Vec<usize>,
     cursor: usize,
+    config: Config,
 }
 
 impl Halving {
-    fn new(node: &Node, budget: u32, rng: &mut Rng) -> Self {
+    fn new(node: &Node, budget: u32, rng: &mut Rng, config: Config) -> Self {
         let noise: Vec<_> = node
             .edges
             .iter()
             .map(|_| {
                 let u = ((rng.next_u64() >> 12) as f64 + 0.5) / (1u64 << 52) as f64;
-                (-(-u.ln()).ln()) as f32
+                config.gumbel_scale * (-(-u.ln()).ln()) as f32
             })
             .collect();
         let mut candidates: Vec<_> = (0..noise.len()).collect();
         candidates.sort_by(|&a, &b| {
             (node.edges[b].logit + noise[b]).total_cmp(&(node.edges[a].logit + noise[a]))
         });
-        candidates.truncate(16.min(budget as usize));
+        candidates.truncate(config.max_considered.min(budget as usize));
         let mut result = Self {
             noise,
             candidates,
             queue: Vec::new(),
             cursor: 0,
+            config,
         };
         result.schedule(budget);
         result
@@ -170,17 +191,19 @@ impl Halving {
     }
 
     fn reduce(&mut self, node: &Node) {
-        let logits = node.improved_logits();
+        let logits = node.improved_logits(self.config);
         self.candidates
             .sort_by(|&a, &b| (logits[b] + self.noise[b]).total_cmp(&(logits[a] + self.noise[a])));
         self.candidates.truncate(self.candidates.len().div_ceil(2));
     }
 
     fn winner(&self, node: &Node) -> usize {
-        let logits = node.improved_logits();
+        let logits = node.improved_logits(self.config);
+        let max_visits = self.candidates.iter().map(|&i| node.edges[i].visits).max().unwrap();
         *self
             .candidates
             .iter()
+            .filter(|&&i| node.edges[i].visits == max_visits)
             .max_by(|&&a, &&b| (logits[a] + self.noise[a]).total_cmp(&(logits[b] + self.noise[b])))
             .unwrap()
     }
@@ -191,6 +214,7 @@ pub struct Search {
     nodes: HashMap<ActorObservation, Node>,
     rng: Rng,
     mode: Mode,
+    config: Config,
     budget: u32,
     completed: u32,
     halving: Option<Halving>,
@@ -199,13 +223,14 @@ pub struct Search {
 }
 
 impl Search {
-    pub fn new(root: ActorObservation, budget: u32, mode: Mode, seed: u64) -> Self {
+    pub fn new(root: ActorObservation, budget: u32, mode: Mode, seed: u64, config: Config) -> Self {
         assert!(budget > 0 && !root.legal_actions().is_empty());
         Self {
             root,
             nodes: HashMap::new(),
             rng: Rng(seed),
             mode,
+            config,
             budget,
             completed: 0,
             halving: None,
@@ -245,7 +270,7 @@ impl Search {
                         .unwrap()
                         .next(node, self.budget - self.completed)
                 } else {
-                    node.select(self.mode)
+                    node.select(self.mode, self.config)
                 };
                 world.apply_legal(node.edges[i].action);
                 self.path.push((o, i));
@@ -267,7 +292,7 @@ impl Search {
         });
         let node = Node::new(&o, logits, relative[0]);
         if self.nodes.is_empty() && self.mode == Mode::Gumbel {
-            self.halving = Some(Halving::new(&node, self.budget, &mut self.rng));
+            self.halving = Some(Halving::new(&node, self.budget, &mut self.rng, self.config));
         }
         self.nodes.insert(o, node);
         if !self.path.is_empty() {
@@ -284,6 +309,24 @@ impl Search {
         self.completed += 1;
     }
 
+    /// Entropy and KL(target || root network prior), before replay quantization.
+    pub fn policy_metrics(&self) -> (f32, f32) {
+        let (_, target) = self.result();
+        let node = &self.nodes[&self.root];
+        let max = node.edges.iter().map(|e| e.logit).fold(f32::NEG_INFINITY, f32::max);
+        let log_z = node.edges.iter().map(|e| (e.logit - max).exp()).sum::<f32>().ln();
+        let mut entropy = 0.0;
+        let mut kl = 0.0;
+        for e in &node.edges {
+            let p = target[e.action as usize];
+            if p > 0.0 {
+                entropy -= p * p.ln();
+                kl += p * (p.ln() - (e.logit - max - log_z));
+            }
+        }
+        (entropy, kl.max(0.0))
+    }
+
     pub fn result(&self) -> (u8, Policy) {
         assert!(self.done());
         let node = &self.nodes[&self.root];
@@ -295,7 +338,7 @@ impl Search {
                 .unwrap()
         };
         let probs = if self.mode == Mode::Gumbel {
-            softmax(&node.improved_logits())
+            softmax(&node.improved_logits(self.config))
         } else {
             node.edges
                 .iter()
@@ -319,7 +362,7 @@ mod tests {
         for mode in [Mode::Gumbel, Mode::Puct] {
             for budget in [1, 3, 16, 33, 128] {
                 let o = WorldState::new(2, 12).observation();
-                let mut search = Search::new(o.clone(), budget, mode, 44);
+                let mut search = Search::new(o.clone(), budget, mode, 44, Config::default());
                 while let Some(leaf) = search.request() {
                     assert!(!leaf.legal_actions().is_empty());
                     search.accept(&[0.0; ACTION_COUNT], [0.5, 0.5, 0.0, 0.0]);
@@ -344,7 +387,7 @@ mod tests {
     fn relative_backup_and_completed_q() {
         let mut o = WorldState::new(3, 12).observation();
         o.actor = 1;
-        let mut s = Search::new(o.clone(), 1, Mode::Gumbel, 3);
+        let mut s = Search::new(o.clone(), 1, Mode::Gumbel, 3, Config::default());
         s.request().unwrap();
         s.accept(&[0.0; ACTION_COUNT], [0.2, 0.3, 0.5, 0.0]);
         let leaf = s.request().unwrap();
@@ -353,7 +396,41 @@ mod tests {
         s.accept(&[0.0; ACTION_COUNT], relative);
         let node = &s.nodes[&o];
         assert!((node.edges.iter().map(|e| e.sum).sum::<f32>() - expected).abs() < 1e-6);
-        let logits = node.improved_logits();
+        let logits = node.improved_logits(Config::default());
         assert!(logits.iter().all(|x| x.is_finite()));
+    }
+
+    #[test]
+    fn halving_partial_stage_cannot_pick_less_visited() {
+        let o = WorldState::new(2, 12).observation();
+        let config = Config { gumbel_scale: 0.0, ..Config::default() };
+        let mut node = Node::new(&o, &[0.0; ACTION_COUNT], 0.5);
+        let mut h = Halving::new(&node, 17, &mut Rng(1), config);
+        for done in 0..17 {
+            let i = h.next(&node, 17 - done);
+            node.edges[i].visits += 1;
+            node.edges[i].sum += 0.5;
+        }
+        let max = h.candidates.iter().map(|&i| node.edges[i].visits).max().unwrap();
+        // Make a less-visited survivor look better by Q, after the partial round.
+        let i = *h.candidates.iter().find(|&&i| node.edges[i].visits < max).unwrap();
+        node.edges[i].sum = node.edges[i].visits as f32;
+        assert_eq!(node.edges[h.winner(&node)].visits, max);
+    }
+
+    #[test]
+    fn equal_q_and_single_action() {
+        let o = WorldState::new(2, 12).observation();
+        let config = Config { q_norm: true, gumbel_scale: 0.0, ..Config::default() };
+        let mut node = Node::new(&o, &[0.0; ACTION_COUNT], 0.5);
+        assert!(node.improved_logits(config).iter().all(|&x| x == 0.0));
+        node.edges.truncate(1);
+        let mut h = Halving::new(&node, 3, &mut Rng(1), config);
+        for remaining in (1..=3).rev() {
+            assert_eq!(h.next(&node, remaining), 0);
+            node.edges[0].visits += 1;
+            node.edges[0].sum += 0.5;
+        }
+        assert_eq!(h.winner(&node), 0);
     }
 }

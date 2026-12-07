@@ -100,12 +100,14 @@ impl GameBatch {
         }
     }
 
+    #[pyo3(signature = (indices, budgets, seeds, mode, options=None))]
     fn search(
         &self,
         indices: Vec<usize>,
         budgets: Vec<u32>,
         seeds: Vec<u64>,
         mode: &str,
+        options: Option<batch_search::SearchOptions>,
     ) -> PyResult<batch_search::SearchBatch> {
         let roots = indices
             .into_iter()
@@ -116,7 +118,7 @@ impl GameBatch {
                     .ok_or_else(|| PyValueError::new_err("game index out of range"))
             })
             .collect::<PyResult<Vec<_>>>()?;
-        batch_search::SearchBatch::new(roots, budgets, seeds, mode)
+        batch_search::SearchBatch::new(roots, budgets, seeds, mode, options)
     }
 
     fn baseline(&self, py: Python<'_>, index: usize, seed: u64, sims: u32) -> PyResult<u8> {
