@@ -38,10 +38,22 @@ impl SearchBatch {
         {
             return Err(PyValueError::new_err("invalid search batch"));
         }
-        let (c_visit, c_scale, q_norm, max_considered, gumbel_scale) = options.unwrap_or_else(|| {
-            (50.0, 0.5, "none".to_owned(), budgets.iter().map(|&b| if b <= 16 { 8 } else { 16 }).collect(), 1.0)
-        });
-        if ![c_visit, c_scale, gumbel_scale].iter().all(|x| x.is_finite() && *x >= 0.0)
+        let (c_visit, c_scale, q_norm, max_considered, gumbel_scale) =
+            options.unwrap_or_else(|| {
+                (
+                    50.0,
+                    0.5,
+                    "none".to_owned(),
+                    budgets
+                        .iter()
+                        .map(|&b| if b <= 16 { 8 } else { 16 })
+                        .collect(),
+                    1.0,
+                )
+            });
+        if ![c_visit, c_scale, gumbel_scale]
+            .iter()
+            .all(|x| x.is_finite() && *x >= 0.0)
             || !matches!(q_norm.as_str(), "none" | "minmax")
             || max_considered.len() != roots.len()
             || max_considered.contains(&0)
@@ -54,9 +66,21 @@ impl SearchBatch {
                 .zip(budgets)
                 .zip(seeds)
                 .zip(max_considered)
-                .map(|(((o, b), s), m)| Search::new(o, b, mode, s, Config {
-                    c_visit, c_scale, q_norm: q_norm == "minmax", max_considered: m, gumbel_scale,
-                }))
+                .map(|(((o, b), s), m)| {
+                    Search::new(
+                        o,
+                        b,
+                        mode,
+                        s,
+                        Config {
+                            c_visit,
+                            c_scale,
+                            q_norm: q_norm == "minmax",
+                            max_considered: m,
+                            gumbel_scale,
+                        },
+                    )
+                })
                 .collect(),
             pending: Vec::new(),
         })

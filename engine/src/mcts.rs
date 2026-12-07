@@ -96,15 +96,31 @@ impl Node {
         } else {
             self.value
         };
-        let qs: Vec<_> = self.edges.iter().map(|e| {
-            if e.visits > 0 { e.sum / e.visits as f32 } else { mixed }
-        }).collect();
+        let qs: Vec<_> = self
+            .edges
+            .iter()
+            .map(|e| {
+                if e.visits > 0 {
+                    e.sum / e.visits as f32
+                } else {
+                    mixed
+                }
+            })
+            .collect();
         let min = qs.iter().copied().fold(f32::INFINITY, f32::min);
         let max = qs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        self.edges.iter().zip(qs).map(|(e, q)| {
-            let q = if config.q_norm { (q - min) / (max - min).max(0.05) } else { q };
-            e.logit + (config.c_visit + max_n as f32) * config.c_scale * q
-        }).collect()
+        self.edges
+            .iter()
+            .zip(qs)
+            .map(|(e, q)| {
+                let q = if config.q_norm {
+                    (q - min) / (max - min).max(0.05)
+                } else {
+                    q
+                };
+                e.logit + (config.c_visit + max_n as f32) * config.c_scale * q
+            })
+            .collect()
     }
 
     fn select(&self, mode: Mode, config: Config) -> usize {
@@ -199,7 +215,12 @@ impl Halving {
 
     fn winner(&self, node: &Node) -> usize {
         let logits = node.improved_logits(self.config);
-        let max_visits = self.candidates.iter().map(|&i| node.edges[i].visits).max().unwrap();
+        let max_visits = self
+            .candidates
+            .iter()
+            .map(|&i| node.edges[i].visits)
+            .max()
+            .unwrap();
         *self
             .candidates
             .iter()
@@ -313,8 +334,17 @@ impl Search {
     pub fn policy_metrics(&self) -> (f32, f32) {
         let (_, target) = self.result();
         let node = &self.nodes[&self.root];
-        let max = node.edges.iter().map(|e| e.logit).fold(f32::NEG_INFINITY, f32::max);
-        let log_z = node.edges.iter().map(|e| (e.logit - max).exp()).sum::<f32>().ln();
+        let max = node
+            .edges
+            .iter()
+            .map(|e| e.logit)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let log_z = node
+            .edges
+            .iter()
+            .map(|e| (e.logit - max).exp())
+            .sum::<f32>()
+            .ln();
         let mut entropy = 0.0;
         let mut kl = 0.0;
         for e in &node.edges {
@@ -403,7 +433,10 @@ mod tests {
     #[test]
     fn halving_partial_stage_cannot_pick_less_visited() {
         let o = WorldState::new(2, 12).observation();
-        let config = Config { gumbel_scale: 0.0, ..Config::default() };
+        let config = Config {
+            gumbel_scale: 0.0,
+            ..Config::default()
+        };
         let mut node = Node::new(&o, &[0.0; ACTION_COUNT], 0.5);
         let mut h = Halving::new(&node, 17, &mut Rng(1), config);
         for done in 0..17 {
@@ -411,9 +444,18 @@ mod tests {
             node.edges[i].visits += 1;
             node.edges[i].sum += 0.5;
         }
-        let max = h.candidates.iter().map(|&i| node.edges[i].visits).max().unwrap();
+        let max = h
+            .candidates
+            .iter()
+            .map(|&i| node.edges[i].visits)
+            .max()
+            .unwrap();
         // Make a less-visited survivor look better by Q, after the partial round.
-        let i = *h.candidates.iter().find(|&&i| node.edges[i].visits < max).unwrap();
+        let i = *h
+            .candidates
+            .iter()
+            .find(|&&i| node.edges[i].visits < max)
+            .unwrap();
         node.edges[i].sum = node.edges[i].visits as f32;
         assert_eq!(node.edges[h.winner(&node)].visits, max);
     }
@@ -421,7 +463,11 @@ mod tests {
     #[test]
     fn equal_q_and_single_action() {
         let o = WorldState::new(2, 12).observation();
-        let config = Config { q_norm: true, gumbel_scale: 0.0, ..Config::default() };
+        let config = Config {
+            q_norm: true,
+            gumbel_scale: 0.0,
+            ..Config::default()
+        };
         let mut node = Node::new(&o, &[0.0; ACTION_COUNT], 0.5);
         assert!(node.improved_logits(config).iter().all(|&x| x == 0.0));
         node.edges.truncate(1);
