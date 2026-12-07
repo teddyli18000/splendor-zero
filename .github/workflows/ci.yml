@@ -41,6 +41,8 @@ jobs:
           python -m venv .venv
           source .venv/bin/activate
           python -m pip install 'maturin>=1.8,<2' 'pytest>=8,<9'
+          python -m pip install torch==2.7.1 --index-url https://download.pytorch.org/whl/cpu
           maturin develop --release
-          python -m pytest -q -s
+          OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 RAYON_NUM_THREADS=2 python -m pytest -q -s
           python scripts/arena.py --pairs 2 --sims 128
+          RAYON_NUM_THREADS=2 python scripts/train.py --smoke --device cpu --output /tmp/splendor-smoke
