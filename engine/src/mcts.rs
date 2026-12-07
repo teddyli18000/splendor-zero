@@ -43,9 +43,18 @@ impl Node {
         let ls: Vec<_> = actions.iter().map(|&a| logits[a as usize]).collect();
         let priors = softmax(&ls);
         Self {
-            edges: actions.into_iter().zip(ls).zip(priors).map(|((action, logit), prior)| Edge {
-                action, logit, prior, visits: 0, sum: 0.0,
-            }).collect(),
+            edges: actions
+                .into_iter()
+                .zip(ls)
+                .zip(priors)
+                .map(|((action, logit), prior)| Edge {
+                    action,
+                    logit,
+                    prior,
+                    visits: 0,
+                    sum: 0.0,
+                })
+                .collect(),
             value,
         }
     }
@@ -66,24 +75,43 @@ impl Node {
         } else {
             self.value
         };
-        self.edges.iter().map(|e| {
-            let q = if e.visits > 0 { e.sum / e.visits as f32 } else { mixed };
-            e.logit + (50.0 + max_n as f32) * 0.1 * q
-        }).collect()
+        self.edges
+            .iter()
+            .map(|e| {
+                let q = if e.visits > 0 {
+                    e.sum / e.visits as f32
+                } else {
+                    mixed
+                };
+                e.logit + (50.0 + max_n as f32) * 0.1 * q
+            })
+            .collect()
     }
 
     fn select(&self, mode: Mode) -> usize {
         let n: u32 = self.edges.iter().map(|e| e.visits).sum();
         let scores: Vec<_> = if mode == Mode::Gumbel {
-            softmax(&self.improved_logits()).into_iter().zip(&self.edges)
-                .map(|(p, e)| p - e.visits as f32 / (1 + n) as f32).collect()
+            softmax(&self.improved_logits())
+                .into_iter()
+                .zip(&self.edges)
+                .map(|(p, e)| p - e.visits as f32 / (1 + n) as f32)
+                .collect()
         } else {
-            self.edges.iter().map(|e| {
-                let q = if e.visits > 0 { e.sum / e.visits as f32 } else { self.value };
-                q + 1.5 * e.prior * ((1 + n) as f32).sqrt() / (1 + e.visits) as f32
-            }).collect()
+            self.edges
+                .iter()
+                .map(|e| {
+                    let q = if e.visits > 0 {
+                        e.sum / e.visits as f32
+                    } else {
+                        self.value
+                    };
+                    q + 1.5 * e.prior * ((1 + n) as f32).sqrt() / (1 + e.visits) as f32
+                })
+                .collect()
         };
-        (0..scores.len()).max_by(|&a, &b| scores[a].total_cmp(&scores[b])).unwrap()
+        (0..scores.len())
+            .max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
+            .unwrap()
     }
 }
 
@@ -96,14 +124,25 @@ struct Halving {
 
 impl Halving {
     fn new(node: &Node, budget: u32, rng: &mut Rng) -> Self {
-        let noise: Vec<_> = node.edges.iter().map(|_| {
-            let u = ((rng.next_u64() >> 12) as f64 + 0.5) / (1u64 << 52) as f64;
-            (-(-u.ln()).ln()) as f32
-        }).collect();
+        let noise: Vec<_> = node
+            .edges
+            .iter()
+            .map(|_| {
+                let u = ((rng.next_u64() >> 12) as f64 + 0.5) / (1u64 << 52) as f64;
+                (-(-u.ln()).ln()) as f32
+            })
+            .collect();
         let mut candidates: Vec<_> = (0..noise.len()).collect();
-        candidates.sort_by(|&a, &b| (node.edges[b].logit + noise[b]).total_cmp(&(node.edges[a].logit + noise[a])));
+        candidates.sort_by(|&a, &b| {
+            (node.edges[b].logit + noise[b]).total_cmp(&(node.edges[a].logit + noise[a]))
+        });
         candidates.truncate(16.min(budget as usize));
-        let mut result = Self { noise, candidates, queue: Vec::new(), cursor: 0 };
+        let mut result = Self {
+            noise,
+            candidates,
+            queue: Vec::new(),
+            cursor: 0,
+        };
         result.schedule(budget);
         result
     }
@@ -132,13 +171,18 @@ impl Halving {
 
     fn reduce(&mut self, node: &Node) {
         let logits = node.improved_logits();
-        self.candidates.sort_by(|&a, &b| (logits[b] + self.noise[b]).total_cmp(&(logits[a] + self.noise[a])));
+        self.candidates
+            .sort_by(|&a, &b| (logits[b] + self.noise[b]).total_cmp(&(logits[a] + self.noise[a])));
         self.candidates.truncate(self.candidates.len().div_ceil(2));
     }
 
     fn winner(&self, node: &Node) -> usize {
         let logits = node.improved_logits();
-        *self.candidates.iter().max_by(|&&a, &&b| (logits[a] + self.noise[a]).total_cmp(&(logits[b] + self.noise[b]))).unwrap()
+        *self
+            .candidates
+            .iter()
+            .max_by(|&&a, &&b| (logits[a] + self.noise[a]).total_cmp(&(logits[b] + self.noise[b])))
+            .unwrap()
     }
 }
 
@@ -157,7 +201,17 @@ pub struct Search {
 impl Search {
     pub fn new(root: ActorObservation, budget: u32, mode: Mode, seed: u64) -> Self {
         assert!(budget > 0 && !root.legal_actions().is_empty());
-        Self { root, nodes: HashMap::new(), rng: Rng(seed), mode, budget, completed: 0, halving: None, pending: None, path: Vec::new() }
+        Self {
+            root,
+            nodes: HashMap::new(),
+            rng: Rng(seed),
+            mode,
+            budget,
+            completed: 0,
+            halving: None,
+            pending: None,
+            path: Vec::new(),
+        }
     }
 
     pub fn done(&self) -> bool {
@@ -175,7 +229,8 @@ impl Search {
             let mut world = WorldState::determinize(&self.root, &mut self.rng);
             loop {
                 if let Some(outcome) = world.outcome() {
-                    let values = std::array::from_fn(|i| outcome.get(i).copied().unwrap_or(0.0) as f32);
+                    let values =
+                        std::array::from_fn(|i| outcome.get(i).copied().unwrap_or(0.0) as f32);
                     self.backup(values);
                     break;
                 }
@@ -185,7 +240,10 @@ impl Search {
                     return self.pending.clone();
                 };
                 let i = if self.path.is_empty() && self.mode == Mode::Gumbel {
-                    self.halving.as_mut().unwrap().next(node, self.budget - self.completed)
+                    self.halving
+                        .as_mut()
+                        .unwrap()
+                        .next(node, self.budget - self.completed)
                 } else {
                     node.select(self.mode)
                 };
@@ -200,7 +258,13 @@ impl Search {
     pub fn accept(&mut self, logits: &Policy, relative: Values) {
         let o = self.pending.take().unwrap();
         let n = o.players.len();
-        let absolute = std::array::from_fn(|i| if i < n { relative[(i + n - o.actor) % n] } else { 0.0 });
+        let absolute = std::array::from_fn(|i| {
+            if i < n {
+                relative[(i + n - o.actor) % n]
+            } else {
+                0.0
+            }
+        });
         let node = Node::new(&o, logits, relative[0]);
         if self.nodes.is_empty() && self.mode == Mode::Gumbel {
             self.halving = Some(Halving::new(&node, self.budget, &mut self.rng));
@@ -226,12 +290,17 @@ impl Search {
         let chosen = if self.mode == Mode::Gumbel {
             self.halving.as_ref().unwrap().winner(node)
         } else {
-            (0..node.edges.len()).max_by_key(|&i| node.edges[i].visits).unwrap()
+            (0..node.edges.len())
+                .max_by_key(|&i| node.edges[i].visits)
+                .unwrap()
         };
         let probs = if self.mode == Mode::Gumbel {
             softmax(&node.improved_logits())
         } else {
-            node.edges.iter().map(|e| e.visits as f32 / self.budget as f32).collect()
+            node.edges
+                .iter()
+                .map(|e| e.visits as f32 / self.budget as f32)
+                .collect()
         };
         let mut target = [0.0; ACTION_COUNT];
         for (edge, p) in node.edges.iter().zip(probs) {
@@ -258,7 +327,10 @@ mod tests {
                 let (a, p) = search.result();
                 assert!(o.legal_actions().contains(&a));
                 assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-5);
-                assert_eq!(search.nodes[&o].edges.iter().map(|e| e.visits).sum::<u32>(), budget);
+                assert_eq!(
+                    search.nodes[&o].edges.iter().map(|e| e.visits).sum::<u32>(),
+                    budget
+                );
                 for (i, x) in p.iter().enumerate() {
                     if o.mask()[i] == 0 {
                         assert_eq!(*x, 0.0);

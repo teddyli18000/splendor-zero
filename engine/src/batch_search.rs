@@ -17,17 +17,31 @@ pub struct SearchBatch {
 }
 
 impl SearchBatch {
-    pub fn new(roots: Vec<ActorObservation>, budgets: Vec<u32>, seeds: Vec<u64>, mode: &str) -> PyResult<Self> {
+    pub fn new(
+        roots: Vec<ActorObservation>,
+        budgets: Vec<u32>,
+        seeds: Vec<u64>,
+        mode: &str,
+    ) -> PyResult<Self> {
         let mode = match mode {
             "gumbel" => Mode::Gumbel,
             "puct" => Mode::Puct,
             _ => return Err(PyValueError::new_err("unknown search mode")),
         };
-        if roots.len() != budgets.len() || roots.len() != seeds.len() || budgets.contains(&0) || roots.iter().any(|o| o.legal_actions().is_empty()) {
+        if roots.len() != budgets.len()
+            || roots.len() != seeds.len()
+            || budgets.contains(&0)
+            || roots.iter().any(|o| o.legal_actions().is_empty())
+        {
             return Err(PyValueError::new_err("invalid search batch"));
         }
         Ok(Self {
-            searches: roots.into_iter().zip(budgets).zip(seeds).map(|((o, b), s)| Search::new(o, b, mode, s)).collect(),
+            searches: roots
+                .into_iter()
+                .zip(budgets)
+                .zip(seeds)
+                .map(|((o, b), s)| Search::new(o, b, mode, s))
+                .collect(),
             pending: Vec::new(),
         })
     }
@@ -37,11 +51,23 @@ impl SearchBatch {
 impl SearchBatch {
     fn request(&mut self, py: Python<'_>) -> PyResult<Requests> {
         if !self.pending.is_empty() {
-            return Err(PyValueError::new_err("submit outstanding leaf evaluations first"));
+            return Err(PyValueError::new_err(
+                "submit outstanding leaf evaluations first",
+            ));
         }
-        let leaves: Vec<_> = py.allow_threads(|| self.searches.par_iter_mut().enumerate().filter_map(|(i, search)| {
-            if search.done() { None } else { search.request().map(|o| (i, o)) }
-        }).collect());
+        let leaves: Vec<_> = py.allow_threads(|| {
+            self.searches
+                .par_iter_mut()
+                .enumerate()
+                .filter_map(|(i, search)| {
+                    if search.done() {
+                        None
+                    } else {
+                        search.request().map(|o| (i, o))
+                    }
+                })
+                .collect()
+        });
         let mut rows = Vec::with_capacity(leaves.len() * OBS_SIZE);
         let mut masks = Vec::with_capacity(leaves.len() * ACTION_COUNT);
         for (i, o) in leaves {
@@ -49,7 +75,11 @@ impl SearchBatch {
             rows.extend(o.encode());
             masks.extend(o.mask());
         }
-        Ok((self.pending.clone(), PyBytes::new(py, &rows).unbind(), PyBytes::new(py, &masks).unbind()))
+        Ok((
+            self.pending.clone(),
+            PyBytes::new(py, &rows).unbind(),
+            PyBytes::new(py, &masks).unbind(),
+        ))
     }
 
     fn accept(&mut self, py: Python<'_>, logits: &[u8], values: &[u8]) -> PyResult<()> {
@@ -58,12 +88,34 @@ impl SearchBatch {
             return Err(PyValueError::new_err("wrong evaluation buffer size"));
         }
         let read = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
-        let policies: Vec<_> = logits.chunks_exact(ACTION_COUNT * 4).map(|row| std::array::from_fn(|i| read(&row[i*4..i*4+4]))).collect();
-        let outcomes: Vec<_> = values.chunks_exact(16).map(|row| std::array::from_fn(|i| read(&row[i*4..i*4+4]))).collect();
-        if policies.iter().any(|p: &[f32; ACTION_COUNT]| p.iter().any(|v| !v.is_finite())) || outcomes.iter().any(|v: &[f32; 4]| v.iter().any(|x| !x.is_finite() || !(0.0..=1.0).contains(x)) || (v.iter().sum::<f32>() - 1.0).abs() > 1e-3) {
+        let policies: Vec<_> = logits
+            .as_chunks::<{ ACTION_COUNT * 4 }>()
+            .0
+            .iter()
+            .map(|row| std::array::from_fn(|i| read(&row[i * 4..i * 4 + 4])))
+            .collect();
+        let outcomes: Vec<_> = values
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|row| std::array::from_fn(|i| read(&row[i * 4..i * 4 + 4])))
+            .collect();
+        if policies
+            .iter()
+            .any(|p: &[f32; ACTION_COUNT]| p.iter().any(|v| !v.is_finite()))
+            || outcomes.iter().any(|v: &[f32; 4]| {
+                v.iter().any(|x| !x.is_finite() || !(0.0..=1.0).contains(x))
+                    || (v.iter().sum::<f32>() - 1.0).abs() > 1e-3
+            })
+        {
             return Err(PyValueError::new_err("nonfinite policy or invalid outcome"));
         }
-        let mut responses = self.pending.drain(..).zip(policies).zip(outcomes).peekable();
+        let mut responses = self
+            .pending
+            .drain(..)
+            .zip(policies)
+            .zip(outcomes)
+            .peekable();
         let mut aligned = Vec::with_capacity(self.searches.len());
         for i in 0..self.searches.len() {
             if responses.peek().is_some_and(|((j, _), _)| *j == i) {
@@ -73,11 +125,16 @@ impl SearchBatch {
                 aligned.push(None);
             }
         }
-        py.allow_threads(|| self.searches.par_iter_mut().zip(aligned).for_each(|(s, response)| {
-            if let Some((p, v)) = response {
-                s.accept(&p, v);
-            }
-        }));
+        py.allow_threads(|| {
+            self.searches
+                .par_iter_mut()
+                .zip(aligned)
+                .for_each(|(s, response)| {
+                    if let Some((p, v)) = response {
+                        s.accept(&p, v);
+                    }
+                })
+        });
         Ok(())
     }
 

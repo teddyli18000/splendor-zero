@@ -100,17 +100,39 @@ impl GameBatch {
         }
     }
 
-    fn search(&self, indices: Vec<usize>, budgets: Vec<u32>, seeds: Vec<u64>, mode: &str) -> PyResult<batch_search::SearchBatch> {
-        let roots = indices.into_iter().map(|i| self.worlds.get(i).map(WorldState::observation).ok_or_else(|| PyValueError::new_err("game index out of range"))).collect::<PyResult<Vec<_>>>()?;
+    fn search(
+        &self,
+        indices: Vec<usize>,
+        budgets: Vec<u32>,
+        seeds: Vec<u64>,
+        mode: &str,
+    ) -> PyResult<batch_search::SearchBatch> {
+        let roots = indices
+            .into_iter()
+            .map(|i| {
+                self.worlds
+                    .get(i)
+                    .map(WorldState::observation)
+                    .ok_or_else(|| PyValueError::new_err("game index out of range"))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
         batch_search::SearchBatch::new(roots, budgets, seeds, mode)
     }
 
     fn baseline(&self, py: Python<'_>, index: usize, seed: u64, sims: u32) -> PyResult<u8> {
-        let world = self.worlds.get(index).filter(|w| !w.done()).ok_or_else(|| PyValueError::new_err("inactive game"))?;
+        let world = self
+            .worlds
+            .get(index)
+            .filter(|w| !w.done())
+            .ok_or_else(|| PyValueError::new_err("inactive game"))?;
         Ok(py.allow_threads(|| {
             let o = world.observation();
             let mut rng = rng::Rng(seed);
-            if sims == 0 { bots::l1(&o, &mut rng) } else { bots::l2(&o, sims, &mut rng) }
+            if sims == 0 {
+                bots::l1(&o, &mut rng)
+            } else {
+                bots::l2(&o, sims, &mut rng)
+            }
         }))
     }
 
