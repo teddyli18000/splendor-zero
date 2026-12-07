@@ -32,4 +32,4 @@ def evaluate_search(search, model, device, bf16=False):
             values.cpu().numpy().astype("<f4", copy=False).tobytes(),
         )
     actions, targets = search.results()
-    return np.asarray(actions, dtype=np.uint8), np.frombuffer(targets, dtype="<f4").reshape(-1, ACTION_COUNT)
+    return np.frombuffer(actions, dtype=np.uint8), np.frombuffer(targets, dtype="<f4").reshape(-1, ACTION_COUNT)
