@@ -13,7 +13,13 @@ pub struct MatchResult {
     pub seconds: [f64; 2],
 }
 
-pub fn play(seed: u64, agent_seeds: [u64; 2], search: [bool; 2], sims: u32, limit: u32) -> MatchResult {
+pub fn play(
+    seed: u64,
+    agent_seeds: [u64; 2],
+    search: [bool; 2],
+    sims: u32,
+    limit: u32,
+) -> MatchResult {
     let mut world = WorldState::new(2, seed);
     let mut rng = agent_seeds.map(Rng);
     let mut seconds = [0.0; 2];
@@ -29,7 +35,12 @@ pub fn play(seed: u64, agent_seeds: [u64; 2], search: [bool; 2], sims: u32, limi
         world.apply_legal(action);
         seconds[actor] += start.elapsed().as_secs_f64();
     }
-    MatchResult { outcome: world.outcome(), scores: world.scores(), turns: world.turns(), seconds }
+    MatchResult {
+        outcome: world.outcome(),
+        scores: world.scores(),
+        turns: world.turns(),
+        seconds,
+    }
 }
 
 pub fn solo(seed: u64, limit: u32) -> Option<u32> {

@@ -64,8 +64,14 @@ fn bonuses(bought: &[u8]) -> [u8; 5] {
 }
 
 fn score(bought: &[u8], nobles: &[u8]) -> u8 {
-    bought.iter().map(|&id| CARDS[id as usize].points).sum::<u8>()
-        + nobles.iter().map(|&id| NOBLES[id as usize].points).sum::<u8>()
+    bought
+        .iter()
+        .map(|&id| CARDS[id as usize].points)
+        .sum::<u8>()
+        + nobles
+            .iter()
+            .map(|&id| NOBLES[id as usize].points)
+            .sum::<u8>()
 }
 
 pub fn total(gems: &[u8; 6]) -> u8 {
@@ -117,7 +123,10 @@ impl ActorObservation {
             Phase::Done => (),
             Phase::Main => {
                 for a in 0..15 {
-                    if self.buy_id(a).is_some_and(|id| payment(id, &player.gems, &discount).is_some()) {
+                    if self
+                        .buy_id(a)
+                        .is_some_and(|id| payment(id, &player.gems, &discount).is_some())
+                    {
                         legal.push(a);
                     }
                 }
@@ -241,9 +250,11 @@ impl WorldState {
     fn setup(n: usize, seed: u64) -> Self {
         let mut rng = Rng(seed);
         let mut decks: [Vec<u8>; 3] = std::array::from_fn(|tier| {
-            CARDS.iter().enumerate().filter_map(|(id, c)| {
-                (c.tier as usize == tier + 1).then_some(id as u8)
-            }).collect()
+            CARDS
+                .iter()
+                .enumerate()
+                .filter_map(|(id, c)| (c.tier as usize == tier + 1).then_some(id as u8))
+                .collect()
         });
         for deck in &mut decks {
             rng.shuffle(deck);
@@ -280,16 +291,23 @@ impl WorldState {
             board: self.board,
             deck_counts: std::array::from_fn(|i| self.decks[i].len() as u8),
             nobles: self.nobles,
-            players: self.players.iter().enumerate().map(|(seat, p)| PlayerView {
-                gems: p.gems,
-                bought: p.bought.clone(),
-                nobles: p.nobles.clone(),
-                reserved: p.reserved.map(|r| r.map(|r| ReserveView {
-                    id: (!r.hidden || seat == self.actor).then_some(r.id),
-                    tier: CARDS[r.id as usize].tier,
-                    hidden: r.hidden,
-                })),
-            }).collect(),
+            players: self
+                .players
+                .iter()
+                .enumerate()
+                .map(|(seat, p)| PlayerView {
+                    gems: p.gems,
+                    bought: p.bought.clone(),
+                    nobles: p.nobles.clone(),
+                    reserved: p.reserved.map(|r| {
+                        r.map(|r| ReserveView {
+                            id: (!r.hidden || seat == self.actor).then_some(r.id),
+                            tier: CARDS[r.id as usize].tier,
+                            hidden: r.hidden,
+                        })
+                    }),
+                })
+                .collect(),
         }
     }
 
@@ -306,7 +324,10 @@ impl WorldState {
     }
 
     pub fn scores(&self) -> Vec<u8> {
-        self.players.iter().map(|p| score(&p.bought, &p.nobles)).collect()
+        self.players
+            .iter()
+            .map(|p| score(&p.bought, &p.nobles))
+            .collect()
     }
 
     /// Winner shares, or None if the game has not ended.
@@ -314,10 +335,23 @@ impl WorldState {
         if !self.done() {
             return None;
         }
-        let best = self.players.iter().map(|p| (score(&p.bought, &p.nobles), 90 - p.bought.len())).max().unwrap();
-        let mut result: Vec<f64> = self.players.iter().map(|p| {
-            if (score(&p.bought, &p.nobles), 90 - p.bought.len()) == best { 1.0 } else { 0.0 }
-        }).collect();
+        let best = self
+            .players
+            .iter()
+            .map(|p| (score(&p.bought, &p.nobles), 90 - p.bought.len()))
+            .max()
+            .unwrap();
+        let mut result: Vec<f64> = self
+            .players
+            .iter()
+            .map(|p| {
+                if (score(&p.bought, &p.nobles), 90 - p.bought.len()) == best {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
         let winners: f64 = result.iter().sum();
         for v in &mut result {
             *v /= winners;
@@ -345,7 +379,10 @@ impl WorldState {
                             self.board[slot] = self.decks[slot / 4].pop().unwrap_or(EMPTY);
                             id
                         } else {
-                            self.players[self.actor].reserved[(action - 12) as usize].take().unwrap().id
+                            self.players[self.actor].reserved[(action - 12) as usize]
+                                .take()
+                                .unwrap()
+                                .id
                         };
                         let p = &mut self.players[self.actor];
                         let pay = payment(id, &p.gems, &bonuses(&p.bought)).unwrap();
@@ -389,7 +426,10 @@ impl WorldState {
                 }
             }
             Phase::Discard => {
-                for (c, amount) in DISCARDS[(action - DISCARD_START) as usize].into_iter().enumerate() {
+                for (c, amount) in DISCARDS[(action - DISCARD_START) as usize]
+                    .into_iter()
+                    .enumerate()
+                {
                     self.players[self.actor].gems[c] -= amount;
                     self.bank[c] += amount;
                 }
@@ -410,9 +450,11 @@ impl WorldState {
 
     fn check_nobles(&mut self) {
         let discount = bonuses(&self.players[self.actor].bought);
-        let mut slots = self.nobles.iter().enumerate().filter_map(|(i, &id)| {
-            eligible(id, &discount).then_some(i)
-        });
+        let mut slots = self
+            .nobles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &id)| eligible(id, &discount).then_some(i));
         if let Some(first) = slots.next() {
             if slots.next().is_some() {
                 self.phase = Phase::Noble;
@@ -428,7 +470,11 @@ impl WorldState {
         self.final_round |= score(&p.bought, &p.nobles) >= 15;
         self.turns += 1;
         self.actor = (self.actor + 1) % self.players.len();
-        self.phase = if self.final_round && self.actor == 0 { Phase::Done } else { Phase::Main };
+        self.phase = if self.final_round && self.actor == 0 {
+            Phase::Done
+        } else {
+            Phase::Main
+        };
     }
 
     /// Sample from the actor's information set, not the live environment.
@@ -446,22 +492,34 @@ impl WorldState {
             }
         }
         let mut decks: [Vec<u8>; 3] = std::array::from_fn(|tier| {
-            CARDS.iter().enumerate().filter_map(|(id, c)| {
-                (!known[id] && c.tier as usize == tier + 1).then_some(id as u8)
-            }).collect()
+            CARDS
+                .iter()
+                .enumerate()
+                .filter_map(|(id, c)| {
+                    (!known[id] && c.tier as usize == tier + 1).then_some(id as u8)
+                })
+                .collect()
         });
         for deck in &mut decks {
             rng.shuffle(deck);
         }
-        let players = o.players.iter().map(|p| Player {
-            gems: p.gems,
-            bought: p.bought.clone(),
-            nobles: p.nobles.clone(),
-            reserved: p.reserved.map(|r| r.map(|r| Reserved {
-                id: r.id.unwrap_or_else(|| decks[(r.tier - 1) as usize].pop().unwrap()),
-                hidden: r.hidden,
-            })),
-        }).collect();
+        let players = o
+            .players
+            .iter()
+            .map(|p| Player {
+                gems: p.gems,
+                bought: p.bought.clone(),
+                nobles: p.nobles.clone(),
+                reserved: p.reserved.map(|r| {
+                    r.map(|r| Reserved {
+                        id: r
+                            .id
+                            .unwrap_or_else(|| decks[(r.tier - 1) as usize].pop().unwrap()),
+                        hidden: r.hidden,
+                    })
+                }),
+            })
+            .collect();
         debug_assert_eq!(o.deck_counts, std::array::from_fn(|i| decks[i].len() as u8));
         Self {
             players,
@@ -521,7 +579,10 @@ impl WorldState {
             }
         }
         assert!(counts.iter().all(|&n| n == 1));
-        assert_eq!(seen_nobles.iter().filter(|&&x| x).count(), self.players.len().max(2) + 1);
+        assert_eq!(
+            seen_nobles.iter().filter(|&&x| x).count(),
+            self.players.len().max(2) + 1
+        );
         let mut initial = [u16::from(bank_size(self.players.len())); 6];
         initial[5] = 5;
         assert_eq!(gems, initial);

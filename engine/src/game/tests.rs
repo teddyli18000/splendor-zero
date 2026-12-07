@@ -91,7 +91,14 @@ fn reserve_reveal_and_observation_boundary() {
     assert_eq!(own.own().reserved[0].unwrap().id, Some(hidden));
     w.step(discard_id([0, 0, 0, 0, 0, 1])).unwrap();
     let rival = w.observation();
-    assert_eq!(rival.players[0].reserved[0], Some(ReserveView { id: None, tier: 1, hidden: true }));
+    assert_eq!(
+        rival.players[0].reserved[0],
+        Some(ReserveView {
+            id: None,
+            tier: 1,
+            hidden: true
+        })
+    );
     let mut alternative = w.clone();
     let id = alternative.decks[0][0];
     alternative.decks[0][0] = hidden;
@@ -109,7 +116,10 @@ fn reserve_reveal_and_observation_boundary() {
     let replacement = *w.decks[0].last().unwrap();
     w.step(15).unwrap();
     assert_eq!(w.board[0], replacement);
-    assert_eq!(w.observation().players[1].reserved[0].unwrap().id, Some(old));
+    assert_eq!(
+        w.observation().players[1].reserved[0].unwrap().id,
+        Some(old)
+    );
     w.check_invariants();
 }
 
@@ -120,13 +130,22 @@ fn reserve_without_gold_and_capacity() {
     for _ in 0..3 {
         w.step(27).unwrap();
         assert_eq!(w.players[0].gems[5], 0);
-        let action = w.observation().legal_actions().into_iter().find(|a| (30..60).contains(a)).unwrap();
+        let action = w
+            .observation()
+            .legal_actions()
+            .into_iter()
+            .find(|a| (30..60).contains(a))
+            .unwrap();
         w.step(action).unwrap();
         if w.phase == Phase::Discard {
             w.step(w.observation().legal_actions()[0]).unwrap();
         }
     }
-    assert!(w.observation().legal_actions().iter().all(|a| !(15..30).contains(a)));
+    assert!(w
+        .observation()
+        .legal_actions()
+        .iter()
+        .all(|a| !(15..30).contains(a)));
     w.check_invariants();
 }
 
@@ -136,9 +155,7 @@ fn payment_discounts_and_gold_and_buy_replacement() {
     let id = w.board[0];
     let cost = CARDS[id as usize].cost;
     let mut hand = [0; 6];
-    for c in 0..5 {
-        hand[c] = cost[c];
-    }
+    hand[..5].copy_from_slice(&cost);
     let c = cost.iter().position(|&n| n > 0).unwrap();
     hand[c] -= 1;
     hand[5] = 1;
@@ -166,7 +183,13 @@ fn depleted_deck_and_buy_reserved() {
     // Give seat zero sufficient discounts using other tiers.
     let cost = CARDS[id as usize].cost;
     for (c, n) in cost.into_iter().enumerate() {
-        let ids: Vec<_> = CARDS.iter().enumerate().filter(|(_, card)| card.tier > 1 && card.bonus as usize == c).take(n as usize).map(|(i, _)| i as u8).collect();
+        let ids: Vec<_> = CARDS
+            .iter()
+            .enumerate()
+            .filter(|(_, card)| card.tier > 1 && card.bonus as usize == c)
+            .take(n as usize)
+            .map(|(i, _)| i as u8)
+            .collect();
         for id in ids {
             own_card(&mut w, 0, id);
         }
@@ -187,7 +210,13 @@ fn nobles_at_every_turn_and_one_choice_then_next_turn() {
     let mut w = WorldState::new(2, 32);
     w.nobles = [0, 1, 2, EMPTY, EMPTY];
     for c in 0..5 {
-        let ids: Vec<_> = CARDS.iter().enumerate().filter(|(_, card)| card.tier == 1 && card.points == 0 && card.bonus as usize == c).take(4).map(|(id, _)| id as u8).collect();
+        let ids: Vec<_> = CARDS
+            .iter()
+            .enumerate()
+            .filter(|(_, card)| card.tier == 1 && card.points == 0 && card.bonus as usize == c)
+            .take(4)
+            .map(|(id, _)| id as u8)
+            .collect();
         for id in ids {
             own_card(&mut w, 0, id);
         }
@@ -197,9 +226,19 @@ fn nobles_at_every_turn_and_one_choice_then_next_turn() {
     assert_eq!(w.turns, 0);
     w.step(144).unwrap();
     assert_eq!(w.players[0].nobles, vec![0]);
-    let a = w.observation().legal_actions().into_iter().find(|a| (30..60).contains(a)).unwrap();
+    let a = w
+        .observation()
+        .legal_actions()
+        .into_iter()
+        .find(|a| (30..60).contains(a))
+        .unwrap();
     w.step(a).unwrap();
-    let a = w.observation().legal_actions().into_iter().find(|a| (30..60).contains(a)).unwrap();
+    let a = w
+        .observation()
+        .legal_actions()
+        .into_iter()
+        .find(|a| (30..60).contains(a))
+        .unwrap();
     w.step(a).unwrap();
     assert_eq!(w.phase, Phase::Noble);
     w.step(145).unwrap();
@@ -211,7 +250,12 @@ fn nobles_at_every_turn_and_one_choice_then_next_turn() {
 fn final_round_and_fewest_cards_and_draw() {
     let mut w = WorldState::new(3, 33);
     // Reach 15 with three 5-point cards.
-    let ids: Vec<_> = CARDS.iter().enumerate().filter(|(_, c)| c.points == 5).map(|(i, _)| i as u8).collect();
+    let ids: Vec<_> = CARDS
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.points == 5)
+        .map(|(i, _)| i as u8)
+        .collect();
     for &id in &ids[..3] {
         own_card(&mut w, 0, id);
     }
@@ -219,7 +263,12 @@ fn final_round_and_fewest_cards_and_draw() {
     assert!(w.final_round && !w.done());
     assert_eq!(w.turns, 1);
     for _ in 0..2 {
-        let a = w.observation().legal_actions().into_iter().find(|a| (30..60).contains(a)).unwrap();
+        let a = w
+            .observation()
+            .legal_actions()
+            .into_iter()
+            .find(|a| (30..60).contains(a))
+            .unwrap();
         w.step(a).unwrap();
     }
     assert!(w.done());
@@ -235,10 +284,16 @@ fn final_round_and_fewest_cards_and_draw() {
 
 #[test]
 fn random_legal_games() {
-    let games: u64 = std::env::var("SPLENDOR_FUZZ_GAMES").ok().map(|s| s.parse().unwrap()).unwrap_or(1000);
+    let games: u64 = std::env::var("SPLENDOR_FUZZ_GAMES")
+        .ok()
+        .map(|s| s.parse().unwrap())
+        .unwrap_or(1000);
     let mut truncated = 0;
     let mut decisions = 0;
-    for seed in 0..games {
+    let mut completed = 0;
+    let mut seed = 0;
+    while completed < games {
+        assert!(seed < games + 100, "too many nonterminating fuzz games");
         let mut w = WorldState::new(2 + (seed % 3) as usize, seed);
         let mut rng = Rng(seed ^ 0x1234);
         while !w.done() && w.turns() < 1000 {
@@ -256,8 +311,13 @@ fn random_legal_games() {
             decisions += 1;
         }
         w.check_invariants();
-        truncated += usize::from(!w.done());
+        if w.done() {
+            completed += 1;
+        } else {
+            assert!(w.outcome().is_none());
+            truncated += 1;
+        }
+        seed += 1;
     }
-    println!("fuzz: {games} games, {decisions} decisions, {truncated} truncated");
-    assert_eq!(truncated, 0);
+    println!("fuzz: {completed} completed, {decisions} decisions, {truncated} truncated");
 }

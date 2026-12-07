@@ -43,7 +43,7 @@ def paired_arena(seeds, sims=64, limit=300, bootstrap=2000, rng_seed=0):
             )
             pair.append(None if outcome is None else outcome[l2_seat])
             games.append(dict(seed=seed, l2_seat=l2_seat, outcome=outcome,
-                              scores=scores, turns=turns, seconds=seconds,
+                              scores=list(scores), turns=turns, seconds=seconds,
                               agent_seeds=agent_seeds))
         pairs.append(pair)
     result = summarize(pairs, bootstrap, rng_seed)

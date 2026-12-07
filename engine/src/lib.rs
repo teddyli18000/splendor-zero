@@ -45,7 +45,10 @@ impl GameBatch {
             return Err(PyValueError::new_err("players must be 2, 3 or 4"));
         }
         Ok(Self {
-            worlds: seeds.into_iter().map(|s| WorldState::new(players, s)).collect(),
+            worlds: seeds
+                .into_iter()
+                .map(|s| WorldState::new(players, s))
+                .collect(),
         })
     }
 
@@ -60,7 +63,10 @@ impl GameBatch {
             }
             (rows, masks)
         });
-        (PyBytes::new(py, &rows).unbind(), PyBytes::new(py, &masks).unbind())
+        (
+            PyBytes::new(py, &rows).unbind(),
+            PyBytes::new(py, &masks).unbind(),
+        )
     }
 
     /// One action per game. 255 is the inactive sentinel for terminal games.
@@ -70,7 +76,11 @@ impl GameBatch {
         }
         let ok = py.allow_threads(|| {
             for (w, &a) in self.worlds.iter().zip(&actions) {
-                if if w.done() { a != 255 } else { !w.observation().legal_actions().contains(&a) } {
+                if if w.done() {
+                    a != 255
+                } else {
+                    !w.observation().legal_actions().contains(&a)
+                } {
                     return false;
                 }
             }
@@ -81,7 +91,11 @@ impl GameBatch {
             }
             true
         });
-        if ok { Ok(()) } else { Err(PyValueError::new_err("illegal batch action")) }
+        if ok {
+            Ok(())
+        } else {
+            Err(PyValueError::new_err("illegal batch action"))
+        }
     }
 
     fn outcomes(&self) -> Vec<Option<Vec<f64>>> {
@@ -90,7 +104,14 @@ impl GameBatch {
 }
 
 #[pyfunction]
-fn play_match(py: Python<'_>, seed: u64, agent_seeds: [u64; 2], search: [bool; 2], sims: u32, limit: u32) -> MatchRow {
+fn play_match(
+    py: Python<'_>,
+    seed: u64,
+    agent_seeds: [u64; 2],
+    search: [bool; 2],
+    sims: u32,
+    limit: u32,
+) -> MatchRow {
     let result = py.allow_threads(|| arena::play(seed, agent_seeds, search, sims, limit));
     (result.outcome, result.scores, result.turns, result.seconds)
 }

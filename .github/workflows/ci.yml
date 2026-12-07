@@ -31,12 +31,9 @@ jobs:
             ~/.cargo/git
             engine/target
           key: cargo-${{ runner.os }}-${{ hashFiles('engine/Cargo.toml', 'engine/Cargo.lock') }}
-      - name: Format staging
-        run: |
-          cargo +stable fmt --manifest-path engine/Cargo.toml
-          git diff -- engine
       - name: Rust tests and lint
         run: |
+          cargo +stable fmt --manifest-path engine/Cargo.toml --check
           SPLENDOR_FUZZ_GAMES=10000 cargo +stable test --release --manifest-path engine/Cargo.toml -- --nocapture
           cargo +stable clippy --manifest-path engine/Cargo.toml --all-targets -- -D warnings
       - name: Build Python extension and test

@@ -3,7 +3,7 @@
 pub struct Rng(pub u64);
 
 impl Rng {
-    pub fn next(&mut self) -> u64 {
+    pub fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -16,7 +16,7 @@ impl Rng {
         let n = n as u64;
         let threshold = n.wrapping_neg() % n;
         loop {
-            let x = self.next();
+            let x = self.next_u64();
             if x >= threshold {
                 return (x % n) as usize;
             }
@@ -37,8 +37,8 @@ mod tests {
     #[test]
     fn reference_stream() {
         let mut rng = Rng(0);
-        assert_eq!(rng.next(), 0xe220a8397b1dcdaf);
-        assert_eq!(rng.next(), 0x6e789e6aa1b965f4);
-        assert_eq!(rng.next(), 0x06c45d188009454f);
+        assert_eq!(rng.next_u64(), 0xe220a8397b1dcdaf);
+        assert_eq!(rng.next_u64(), 0x6e789e6aa1b965f4);
+        assert_eq!(rng.next_u64(), 0x06c45d188009454f);
     }
 }

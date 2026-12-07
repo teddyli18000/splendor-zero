@@ -9,15 +9,19 @@ use crate::rng::Rng;
 
 fn deficit(id: u8, p: &PlayerView, gems: &[u8; 6]) -> u8 {
     let discount = p.bonuses();
-    let missing: u8 = (0..5).map(|c| {
-        CARDS[id as usize].cost[c].saturating_sub(discount[c] + gems[c])
-    }).sum();
+    let missing: u8 = (0..5)
+        .map(|c| CARDS[id as usize].cost[c].saturating_sub(discount[c] + gems[c]))
+        .sum();
     missing.saturating_sub(gems[5])
 }
 
 fn targets(o: &ActorObservation) -> Vec<u8> {
-    o.board.iter().copied().filter(|&id| id != EMPTY)
-        .chain(o.own().reserved.iter().flatten().filter_map(|r| r.id)).collect()
+    o.board
+        .iter()
+        .copied()
+        .filter(|&id| id != EMPTY)
+        .chain(o.own().reserved.iter().flatten().filter_map(|r| r.id))
+        .collect()
 }
 
 fn value_of_card(o: &ActorObservation, id: u8) -> f64 {
@@ -25,42 +29,57 @@ fn value_of_card(o: &ActorObservation, id: u8) -> f64 {
     let card = CARDS[id as usize];
     let bonus = card.bonus as usize;
     let discounts = p.bonuses();
-    let noble_gain = o.nobles.iter().copied().filter(|&n| n != EMPTY).map(|n| {
-        let req = NOBLES[n as usize].requirements;
-        let missing: u8 = (0..5).map(|c| req[c].saturating_sub(discounts[c])).sum();
-        if discounts[bonus] < req[bonus] {
-            3.0 / f64::from(missing.max(1))
-        } else {
-            0.0
-        }
-    }).fold(0.0, f64::max);
+    let noble_gain = o
+        .nobles
+        .iter()
+        .copied()
+        .filter(|&n| n != EMPTY)
+        .map(|n| {
+            let req = NOBLES[n as usize].requirements;
+            let missing: u8 = (0..5).map(|c| req[c].saturating_sub(discounts[c])).sum();
+            if discounts[bonus] < req[bonus] {
+                3.0 / f64::from(missing.max(1))
+            } else {
+                0.0
+            }
+        })
+        .fold(0.0, f64::max);
     let engine = if p.bought.len() < 8 { 2.5 } else { 0.8 };
     1.0 + f64::from(card.points) * 2.0 + engine + noble_gain
 }
 
 fn potential(o: &ActorObservation, gems: &[u8; 6], cards: &[(u8, f64)]) -> f64 {
-    cards.iter().map(|&(id, quality)| {
-        quality / (1.0 + f64::from(deficit(id, o.own(), gems)))
-    }).fold(0.0, f64::max)
+    cards
+        .iter()
+        .map(|&(id, quality)| quality / (1.0 + f64::from(deficit(id, o.own(), gems))))
+        .fold(0.0, f64::max)
 }
 
 fn blocking(o: &ActorObservation, id: u8) -> f64 {
-    o.players.iter().enumerate().filter(|(seat, _)| *seat != o.actor).map(|(_, p)| {
-        let d = deficit(id, p, &p.gems);
-        let points = CARDS[id as usize].points;
-        if d == 0 && p.score() + points >= 15 {
-            18.0
-        } else {
-            f64::from(points) / (1.0 + f64::from(d))
-        }
-    }).fold(0.0, f64::max)
+    o.players
+        .iter()
+        .enumerate()
+        .filter(|(seat, _)| *seat != o.actor)
+        .map(|(_, p)| {
+            let d = deficit(id, p, &p.gems);
+            let points = CARDS[id as usize].points;
+            if d == 0 && p.score() + points >= 15 {
+                18.0
+            } else {
+                f64::from(points) / (1.0 + f64::from(d))
+            }
+        })
+        .fold(0.0, f64::max)
 }
 
 /// Tempo heuristic with opponent denial, noble progress and hand management.
 pub fn l1(o: &ActorObservation, rng: &mut Rng) -> u8 {
     let actions = o.legal_actions();
     let p = o.own();
-    let cards: Vec<_> = targets(o).into_iter().map(|id| (id, value_of_card(o, id))).collect();
+    let cards: Vec<_> = targets(o)
+        .into_iter()
+        .map(|id| (id, value_of_card(o, id)))
+        .collect();
     let current = potential(o, &p.gems, &cards);
     let mut best = f64::NEG_INFINITY;
     let mut choice = actions[0];
@@ -94,12 +113,14 @@ pub fn l1(o: &ActorObservation, rng: &mut Rng) -> u8 {
                 let future = if overflow == 0 {
                     potential(o, &gems, &cards)
                 } else {
-                    DISCARDS.iter().filter(|d| {
-                        total(d) == overflow && (0..6).all(|c| d[c] <= gems[c])
-                    }).map(|d| {
-                        let kept = std::array::from_fn(|c| gems[c] - d[c]);
-                        potential(o, &kept, &cards)
-                    }).fold(0.0, f64::max)
+                    DISCARDS
+                        .iter()
+                        .filter(|d| total(d) == overflow && (0..6).all(|c| d[c] <= gems[c]))
+                        .map(|d| {
+                            let kept = std::array::from_fn(|c| gems[c] - d[c]);
+                            potential(o, &kept, &cards)
+                        })
+                        .fold(0.0, f64::max)
                 };
                 3.0 * (future - current) + f64::from(total(&gems).min(10) - total(&p.gems)) * 0.3
             }
@@ -110,11 +131,18 @@ pub fn l1(o: &ActorObservation, rng: &mut Rng) -> u8 {
             }
             NOBLE_START..=148 => {
                 let id = o.nobles[(a - NOBLE_START) as usize];
-                o.players.iter().enumerate().filter(|(seat, _)| *seat != o.actor).map(|(_, rival)| {
-                    let b = rival.bonuses();
-                    let missing: u8 = (0..5).map(|c| NOBLES[id as usize].requirements[c].saturating_sub(b[c])).sum();
-                    1.0 / (1.0 + f64::from(missing))
-                }).sum()
+                o.players
+                    .iter()
+                    .enumerate()
+                    .filter(|(seat, _)| *seat != o.actor)
+                    .map(|(_, rival)| {
+                        let b = rival.bonuses();
+                        let missing: u8 = (0..5)
+                            .map(|c| NOBLES[id as usize].requirements[c].saturating_sub(b[c]))
+                            .sum();
+                        1.0 / (1.0 + f64::from(missing))
+                    })
+                    .sum()
             }
             _ => -10.0,
         };
@@ -158,11 +186,20 @@ pub fn l2(root: &ActorObservation, simulations: u32, rng: &mut Rng) -> u8 {
         while !world.done() && world.turns() < horizon {
             let o = world.observation();
             let edges = tree.entry(o.clone()).or_insert_with(|| {
-                o.legal_actions().into_iter().map(|action| Edge { action, visits: 0, sum: 0.0 }).collect()
+                o.legal_actions()
+                    .into_iter()
+                    .map(|action| Edge {
+                        action,
+                        visits: 0,
+                        sum: 0.0,
+                    })
+                    .collect()
             });
-            let unvisited: Vec<usize> = edges.iter().enumerate().filter_map(|(i, e)| {
-                (e.visits == 0).then_some(i)
-            }).collect();
+            let unvisited: Vec<usize> = edges
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| (e.visits == 0).then_some(i))
+                .collect();
             let fresh = !unvisited.is_empty();
             let i = if fresh {
                 unvisited[rng.index(unvisited.len())]
@@ -171,7 +208,9 @@ pub fn l2(root: &ActorObservation, simulations: u32, rng: &mut Rng) -> u8 {
                 let uct = |e: &Edge| {
                     e.sum / f64::from(e.visits) + (2.0 * log_n / f64::from(e.visits)).sqrt()
                 };
-                (0..edges.len()).max_by(|&a, &b| uct(&edges[a]).total_cmp(&uct(&edges[b]))).unwrap()
+                (0..edges.len())
+                    .max_by(|&a, &b| uct(&edges[a]).total_cmp(&uct(&edges[b])))
+                    .unwrap()
             };
             world.apply_legal(edges[i].action);
             path.push((o, i));
@@ -188,7 +227,10 @@ pub fn l2(root: &ActorObservation, simulations: u32, rng: &mut Rng) -> u8 {
             let scores = world.scores();
             let max = *scores.iter().max().unwrap();
             let count = scores.iter().filter(|&&s| s == max).count();
-            scores.iter().map(|&s| if s == max { 1.0 / count as f64 } else { 0.0 }).collect()
+            scores
+                .iter()
+                .map(|&s| if s == max { 1.0 / count as f64 } else { 0.0 })
+                .collect()
         });
         for (o, i) in path {
             let actor = o.actor;
@@ -197,5 +239,10 @@ pub fn l2(root: &ActorObservation, simulations: u32, rng: &mut Rng) -> u8 {
             edge.sum += values[actor];
         }
     }
-    tree.get(root).unwrap().iter().max_by_key(|e| e.visits).unwrap().action
+    tree.get(root)
+        .unwrap()
+        .iter()
+        .max_by_key(|e| e.visits)
+        .unwrap()
+        .action
 }
