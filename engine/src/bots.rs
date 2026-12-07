@@ -279,4 +279,3 @@ mod tests {
         assert_eq!(root_action(&edges, &mut Rng(0)), 1);
     }
 }
-
