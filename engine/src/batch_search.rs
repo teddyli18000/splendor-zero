@@ -6,7 +6,9 @@ use rayon::prelude::*;
 
 use crate::actions::ACTION_COUNT;
 use crate::game::{ActorObservation, OBS_SIZE};
-use crate::mcts::{Mode, Search};
+use crate::mcts::{Config, Mode, Search};
+
+pub type SearchOptions = (f32, f32, String, Vec<usize>, f32);
 
 type Requests = (Vec<usize>, Py<PyBytes>, Py<PyBytes>);
 
@@ -22,6 +24,7 @@ impl SearchBatch {
         budgets: Vec<u32>,
         seeds: Vec<u64>,
         mode: &str,
+        options: Option<SearchOptions>,
     ) -> PyResult<Self> {
         let mode = match mode {
             "gumbel" => Mode::Gumbel,
@@ -35,12 +38,49 @@ impl SearchBatch {
         {
             return Err(PyValueError::new_err("invalid search batch"));
         }
+        let (c_visit, c_scale, q_norm, max_considered, gumbel_scale) =
+            options.unwrap_or_else(|| {
+                (
+                    50.0,
+                    0.5,
+                    "none".to_owned(),
+                    budgets
+                        .iter()
+                        .map(|&b| if b <= 16 { 8 } else { 16 })
+                        .collect(),
+                    1.0,
+                )
+            });
+        if ![c_visit, c_scale, gumbel_scale]
+            .iter()
+            .all(|x| x.is_finite() && *x >= 0.0)
+            || !matches!(q_norm.as_str(), "none" | "minmax")
+            || max_considered.len() != roots.len()
+            || max_considered.contains(&0)
+        {
+            return Err(PyValueError::new_err("invalid search options"));
+        }
         Ok(Self {
             searches: roots
                 .into_iter()
                 .zip(budgets)
                 .zip(seeds)
-                .map(|((o, b), s)| Search::new(o, b, mode, s))
+                .zip(max_considered)
+                .map(|(((o, b), s), m)| {
+                    Search::new(
+                        o,
+                        b,
+                        mode,
+                        s,
+                        Config {
+                            c_visit,
+                            c_scale,
+                            q_norm: q_norm == "minmax",
+                            max_considered: m,
+                            gumbel_scale,
+                        },
+                    )
+                })
                 .collect(),
             pending: Vec::new(),
         })
@@ -136,6 +176,13 @@ impl SearchBatch {
                 })
         });
         Ok(())
+    }
+
+    fn policy_metrics(&self) -> PyResult<Vec<(f32, f32)>> {
+        if self.searches.iter().any(|s| !s.done()) {
+            return Err(PyValueError::new_err("search not finished"));
+        }
+        Ok(self.searches.iter().map(Search::policy_metrics).collect())
     }
 
     fn results(&self, py: Python<'_>) -> PyResult<(Vec<u8>, Py<PyBytes>)> {

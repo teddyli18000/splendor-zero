@@ -27,7 +27,8 @@ def train_step(model, optimizer, replay, rng, device, batch_size, bf16=False,
         margin_loss = F.smooth_l1_loss(margin / 15, tensor("score_diff") / 15)
         loss = policy_loss + value_loss + aux_weight * (tempo_loss + margin_loss)
     loss.backward()
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
     optimizer.step()
     return {key: float(x.detach()) for key, x in dict(
         loss=loss, policy=policy_loss, value=value_loss,
-        tempo=tempo_loss, margin=margin_loss).items()}
+        tempo=tempo_loss, margin=margin_loss, grad_norm=grad_norm).items()}

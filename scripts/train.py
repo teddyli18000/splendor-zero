@@ -1,7 +1,7 @@
 """Phased self-play, compact replay, AdamW, checkpoint and paired evaluation."""
 
 import argparse
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 from time import perf_counter
@@ -9,9 +9,11 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from splendor_zero.arena.agents import Baseline, Neural, paired_agents
+from splendor_zero.arena.agents import Baseline, Neural, paired_agents_batched
 from splendor_zero.nn import ModelConfig, SetAttention
+from splendor_zero.search import SearchConfig
 from splendor_zero.train import train_step
+from splendor_zero.train.schedule import ReplayBudget, lr_scheduler
 from splendor_zero.train.replay import Replay
 from splendor_zero.train.selfplay import selfplay
 
@@ -22,7 +24,7 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--iterations", type=int, default=100)
-    parser.add_argument("--games", type=int, default=64)
+    parser.add_argument("--games", type=int, default=256)
     parser.add_argument("--players", type=int, choices=(2, 3, 4), default=2)
     parser.add_argument("--fast", type=int, default=16)
     parser.add_argument("--full", type=int, default=128)
@@ -30,27 +32,51 @@ def main():
     parser.add_argument("--search-mode", choices=("gumbel", "puct"), default="gumbel")
     parser.add_argument("--capacity", type=int, default=500_000)
     parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--updates", type=int, default=100)
+    parser.add_argument("--replay-ratio", type=float, default=2.0)
+    parser.add_argument("--warmup-games", type=int, default=256)
+    parser.add_argument("--weight-decay", type=float, default=0.01)
+    parser.add_argument("--lr-warmup-steps", type=int, default=0)
+    parser.add_argument("--lr-cosine-steps", type=int, default=0)
+    parser.add_argument("--c-visit", type=float, default=50.0)
+    parser.add_argument("--c-scale", type=float, default=0.5)
+    parser.add_argument("--q-norm", choices=("none", "minmax"), default="none")
+    parser.add_argument("--max-considered-fast", type=int, default=8)
+    parser.add_argument("--max-considered-full", type=int, default=16)
+    parser.add_argument("--gumbel-scale", type=float, default=1.0)
+    parser.add_argument("--arena-gumbel-scale", type=float, default=0.0)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--limit", type=int, default=400)
     parser.add_argument("--arena-every", type=int, default=5)
-    parser.add_argument("--arena-pairs", type=int, default=8)
+    parser.add_argument("--arena-pairs", type=int, default=16)
     parser.add_argument("--arena-sims", type=int, default=128)
+    parser.add_argument("--arena-opponent", choices=("l1", "l2"), default="l1")
+    parser.add_argument("--arena-seed", type=int, default=900_000_000)
+    parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--output", type=Path, default=Path("runs/m2"))
+    parser.add_argument("--output", type=Path, default=Path("runs/m3"))
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--replay-path", type=Path)
     args = parser.parse_args()
     if args.smoke:
-        args.iterations, args.games, args.fast, args.full = 1, 4, 2, 4
-        args.capacity, args.batch_size, args.updates = 4096, 16, 2
+        args.iterations, args.games, args.fast, args.full = 2, 4, 2, 4
+        args.capacity, args.batch_size, args.warmup_games = 4096, 128, 8
+        args.lr_warmup_steps, args.lr_cosine_steps = 2, 10
         args.full_prob, args.limit = 0.5, 300
         args.arena_every, args.arena_pairs, args.arena_sims = 1, 1, 2
         torch.set_num_threads(1)
     if min(args.iterations, args.games, args.fast, args.full, args.capacity,
-           args.batch_size, args.updates, args.limit, args.arena_every,
-           args.arena_pairs, args.arena_sims) <= 0 or not 0 < args.full_prob <= 1:
+           args.batch_size, args.limit, args.arena_every,
+           args.arena_pairs, args.arena_sims, args.max_considered_fast,
+           args.max_considered_full) <= 0 or not 0 < args.full_prob <= 1:
         parser.error("positive sizes/budgets and 0 < full-prob <= 1 required")
+    if args.warmup_games < 0 or min(args.lr_warmup_steps, args.lr_cosine_steps) < 0:
+        parser.error("warmup and scheduler lengths must be nonnegative")
+    if not all(np.isfinite(x) and x >= 0 for x in (
+            args.replay_ratio, args.weight_decay, args.c_visit, args.c_scale,
+            args.gumbel_scale, args.arena_gumbel_scale)) or args.replay_ratio == 0:
+        parser.error("invalid replay/search/optimizer parameters")
+    if args.eval_only and not args.resume:
+        parser.error("--eval-only requires --resume checkpoint")
     device = torch.device(args.device)
     if args.bf16 and device.type != "cuda":
         parser.error("--bf16 requires CUDA")
@@ -61,46 +87,96 @@ def main():
     if checkpoint:
         config = ModelConfig(**checkpoint["config"])
     model = SetAttention(config).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr)
+    search_config = SearchConfig(args.c_visit, args.c_scale, args.q_norm,
+                                 args.max_considered_fast, args.max_considered_full,
+                                 args.gumbel_scale)
+    arena_config = replace(search_config, gumbel_scale=args.arena_gumbel_scale)
+
+    def evaluate():
+        return paired_agents_batched(
+            Neural(model, device, args.arena_sims, args.search_mode, args.bf16, arena_config),
+            Baseline(args.arena_sims if args.arena_opponent == "l2" else 0),
+            range(args.arena_seed, args.arena_seed + args.arena_pairs),
+            limit=args.limit, bootstrap=200 if args.smoke else 2000)
+
+    if args.eval_only:
+        model.load_state_dict(checkpoint["model"])
+        print(json.dumps(dict(arena=evaluate(), search_config=asdict(arena_config),
+                              opponent=args.arena_opponent, sims=args.arena_sims)), flush=True)
+        return
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    schedule_config = dict(warmup_steps=args.lr_warmup_steps, cosine_steps=args.lr_cosine_steps)
+    if checkpoint and checkpoint.get("schedule_config") is not None:
+        schedule_config = checkpoint["schedule_config"]
+    scheduler = lr_scheduler(optimizer, **schedule_config)
     first_iteration = 0
     if checkpoint:
         model.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
+        for group in optimizer.param_groups:
+            group["weight_decay"] = args.weight_decay
+        if checkpoint.get("scheduler") is not None:
+            scheduler.load_state_dict(checkpoint["scheduler"])
+        else:
+            # M2 checkpoints have no scheduler. Start the new schedule at step 0.
+            for group, rate in zip(optimizer.param_groups, scheduler.get_last_lr()):
+                group["lr"] = rate
         rng.bit_generator.state = checkpoint["rng"]
         torch.set_rng_state(checkpoint["torch_rng"])
         first_iteration = checkpoint["iteration"]
     args.output.mkdir(parents=True, exist_ok=True)
     replay = Replay(args.capacity, args.replay_path)
+    budget = ReplayBudget(args.replay_ratio, args.warmup_games)
+    total_updates = 0
     print(json.dumps(dict(parameters=sum(p.numel() for p in model.parameters()),
                           replay_bytes=replay.nbytes, device=str(device))), flush=True)
     for iteration in range(first_iteration + 1, first_iteration + args.iterations + 1):
         start = perf_counter()
         stats = selfplay(model, replay, rng, device, games=args.games, players=args.players,
                          fast=args.fast, full=args.full, full_prob=args.full_prob,
-                         mode=args.search_mode, limit=args.limit, bf16=args.bf16)
+                         mode=args.search_mode, limit=args.limit, bf16=args.bf16, config=search_config)
         elapsed = perf_counter() - start
-        if not replay.size:
-            raise RuntimeError(f"no completed self-play samples: {stats}")
-        metrics = [train_step(model, optimizer, replay, rng, device,
-                              args.batch_size, args.bf16) for _ in range(args.updates)]
-        print(json.dumps(dict(iteration=iteration, **stats, selfplay_seconds=elapsed,
-                              replay_size=replay.size, losses=metrics[-1])), flush=True)
+        updates = budget.updates(stats["completed"], stats["samples"], args.batch_size)
+        update_start = perf_counter()
+        metrics = []
+        for _ in range(updates):
+            metrics.append(train_step(model, optimizer, replay, rng, device,
+                                      args.batch_size, args.bf16))
+            scheduler.step()
+        optimizer_seconds = perf_counter() - update_start
+        total_updates += updates
+        mean = {key: sum(m[key] for m in metrics) / len(metrics)
+                for key in metrics[0]} if metrics else None
+        reads = updates * args.batch_size
+        report = None
+        arena_seconds = 0.0
+        if updates and iteration % args.arena_every == 0:
+            arena_start = perf_counter()
+            report = evaluate()
+            arena_seconds = perf_counter() - arena_start
+            print(json.dumps(dict(iteration=iteration, arena=report)), flush=True)
+        print(json.dumps(dict(iteration=iteration, **stats, replay_size=replay.size,
+                              warmup_completed=budget.completed,
+                              warming_up=budget.completed < budget.warmup_games,
+                              updates=updates, sample_reads=reads,
+                              reads_per_new_sample=reads / stats["samples"] if stats["samples"] else None,
+                              losses=mean, lr=optimizer.param_groups[0]["lr"],
+                              selfplay_seconds=elapsed, optimizer_seconds=optimizer_seconds,
+                              arena_seconds=arena_seconds)), flush=True)
         if args.smoke:
             assert stats["completed"] > 0 and stats["full_samples"] > 0
             assert all(np.isfinite(v) for m in metrics for v in m.values())
-        if iteration % args.arena_every == 0:
-            # Fixed holdout seed namespace, not used to choose self-play seeds.
-            report = paired_agents(Neural(model, device, args.arena_sims, args.search_mode, args.bf16),
-                                   Baseline(), range(900_000_000, 900_000_000 + args.arena_pairs),
-                                   limit=args.limit, bootstrap=200 if args.smoke else 2000)
-            print(json.dumps(dict(iteration=iteration, arena=report)), flush=True)
-            if args.smoke:
-                assert report["unfinished"] == 0
+            if iteration == first_iteration + 1:
+                assert updates == 0
+            if iteration == first_iteration + args.iterations:
+                assert total_updates > 0 and report is not None and report["unfinished"] == 0
         path = args.output / f"iteration-{iteration:06d}.pt"
         torch.save(dict(config=asdict(config), model=model.state_dict(), optimizer=optimizer.state_dict(),
                         iteration=iteration, rng=rng.bit_generator.state,
-                        torch_rng=torch.get_rng_state()), path)
-        if args.smoke:
+                        torch_rng=torch.get_rng_state(), scheduler=scheduler.state_dict(),
+                        schedule_config=schedule_config), path)
+        if args.smoke and iteration == first_iteration + args.iterations:
             assert path.is_file()
             print("SMOKE_OK", flush=True)
 
