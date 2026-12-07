@@ -24,10 +24,10 @@ def fresh_value_ce(model, replay, new_samples, rng, device, bf16=False, count=25
     model.eval()
     with autocast(device, bf16):
         _, value, _, _ = model(
-            torch.from_numpy(np.ascontiguousarray(rows["obs"])).to(device),
-            torch.from_numpy(np.ascontiguousarray(rows["mask"])).to(device),
+            torch.from_numpy(rows["obs"].copy()).to(device),
+            torch.from_numpy(rows["mask"].copy()).to(device),
         )
-        return float(value_ce(value, torch.from_numpy(np.ascontiguousarray(rows["value"])).to(device)))
+        return float(value_ce(value, torch.from_numpy(rows["value"].copy()).to(device)))
 
 
 def train_step(model, optimizer, replay, rng, device, batch_size, bf16=False,
@@ -36,7 +36,7 @@ def train_step(model, optimizer, replay, rng, device, batch_size, bf16=False,
     rows = replay.sample(batch_size, rng)
 
     def tensor(name):
-        return torch.from_numpy(np.ascontiguousarray(rows[name])).to(device)
+        return torch.from_numpy(rows[name].copy()).to(device)
 
     optimizer.zero_grad(set_to_none=True)
     with autocast(device, bf16):
