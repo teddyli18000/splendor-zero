@@ -38,3 +38,9 @@ class Replay:
 
     def sample(self, count, rng):
         return self.data[rng.integers(self.size, size=count)]
+
+    def sample_recent(self, count, new_samples, rng):
+        """Sample only the surviving rows written in the latest wave."""
+        n = min(new_samples, self.size)
+        offsets = rng.choice(n, size=min(count, n), replace=False)
+        return self.data[(self.cursor - n + offsets) % self.capacity]
