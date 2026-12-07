@@ -148,8 +148,8 @@ impl ActorObservation {
                         legal.push(30 + i as u8);
                     }
                 }
-                for c in 0..5 {
-                    if self.bank[c] >= 4 {
+                for (c, &available) in self.bank[..5].iter().enumerate() {
+                    if available >= 4 {
                         legal.push(55 + c as u8);
                     }
                 }
