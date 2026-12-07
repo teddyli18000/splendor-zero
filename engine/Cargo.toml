@@ -1,0 +1,11 @@
+[package]
+name = "splendor-zero-engine"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "_engine"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = "=0.23.5"

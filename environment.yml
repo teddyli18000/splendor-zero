@@ -1,0 +1,12 @@
+name: splendor-zero
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu128
+      - torch==2.7.1+cu128
+      - numpy
+      - maturin>=1.8,<2
+      - pytest>=8,<9

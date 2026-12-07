@@ -1,0 +1,22 @@
+[build-system]
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
+
+[project]
+name = "splendor-zero"
+version = "0.1.0"
+description = "Classic Splendor AI engine"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+test = ["pytest>=8,<9"]
+
+[tool.maturin]
+manifest-path = "engine/Cargo.toml"
+python-source = "."
+module-name = "splendor_zero._engine"
+features = ["pyo3/extension-module"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
