@@ -43,4 +43,4 @@ jobs:
           python -m pip install 'maturin>=1.8,<2' 'pytest>=8,<9'
           maturin develop --release
           python -m pytest -q -s
-          python scripts/arena.py --pairs 2 --sims 16
+          python scripts/arena.py --pairs 2 --sims 128

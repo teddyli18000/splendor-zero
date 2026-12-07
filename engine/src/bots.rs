@@ -239,10 +239,44 @@ pub fn l2(root: &ActorObservation, simulations: u32, rng: &mut Rng) -> u8 {
             edge.sum += values[actor];
         }
     }
-    tree.get(root)
-        .unwrap()
-        .iter()
-        .max_by_key(|e| e.visits)
-        .unwrap()
-        .action
+    root_action(tree.get(root).unwrap(), rng)
 }
+
+fn root_action(edges: &[Edge], rng: &mut Rng) -> u8 {
+    let best = edges
+        .iter()
+        .max_by(|a, b| {
+            a.visits
+                .cmp(&b.visits)
+                .then_with(|| a.sum.total_cmp(&b.sum))
+        })
+        .unwrap();
+    let ties: Vec<_> = edges
+        .iter()
+        .filter(|e| e.visits == best.visits && e.sum == best.sum)
+        .collect();
+    ties[rng.index(ties.len())].action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_visit_ties_prefer_better_mean_value() {
+        let edges = [
+            Edge {
+                action: 1,
+                visits: 1,
+                sum: 1.0,
+            },
+            Edge {
+                action: 55,
+                visits: 1,
+                sum: 0.0,
+            },
+        ];
+        assert_eq!(root_action(&edges, &mut Rng(0)), 1);
+    }
+}
+
