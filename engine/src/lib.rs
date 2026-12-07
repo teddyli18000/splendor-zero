@@ -1,8 +1,10 @@
 pub mod actions;
 pub mod arena;
+pub mod batch_search;
 pub mod bots;
 pub mod catalog;
 pub mod game;
+pub mod mcts;
 pub mod rng;
 
 use pyo3::exceptions::PyValueError;
@@ -98,6 +100,24 @@ impl GameBatch {
         }
     }
 
+    fn search(&self, indices: Vec<usize>, budgets: Vec<u32>, seeds: Vec<u64>, mode: &str) -> PyResult<batch_search::SearchBatch> {
+        let roots = indices.into_iter().map(|i| self.worlds.get(i).map(WorldState::observation).ok_or_else(|| PyValueError::new_err("game index out of range"))).collect::<PyResult<Vec<_>>>()?;
+        batch_search::SearchBatch::new(roots, budgets, seeds, mode)
+    }
+
+    fn baseline(&self, py: Python<'_>, index: usize, seed: u64, sims: u32) -> PyResult<u8> {
+        let world = self.worlds.get(index).filter(|w| !w.done()).ok_or_else(|| PyValueError::new_err("inactive game"))?;
+        Ok(py.allow_threads(|| {
+            let o = world.observation();
+            let mut rng = rng::Rng(seed);
+            if sims == 0 { bots::l1(&o, &mut rng) } else { bots::l2(&o, sims, &mut rng) }
+        }))
+    }
+
+    fn scores(&self) -> Vec<Vec<u8>> {
+        self.worlds.iter().map(WorldState::scores).collect()
+    }
+
     fn outcomes(&self) -> Vec<Option<Vec<f64>>> {
         self.worlds.iter().map(WorldState::outcome).collect()
     }
@@ -128,6 +148,7 @@ fn _engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(play_match, m)?)?;
     m.add_function(wrap_pyfunction!(solo_turns, m)?)?;
     m.add_class::<GameBatch>()?;
+    m.add_class::<batch_search::SearchBatch>()?;
     m.add("OBS_SIZE", OBS_SIZE)?;
     m.add("ACTION_COUNT", ACTION_COUNT)?;
     Ok(())
