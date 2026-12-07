@@ -7,7 +7,7 @@ name = "splendor-zero"
 version = "0.1.0"
 description = "Classic Splendor AI engine"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["numpy>=1.26,<3"]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<9"]

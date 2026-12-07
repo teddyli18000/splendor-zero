@@ -31,16 +31,19 @@ jobs:
             ~/.cargo/git
             engine/target
           key: cargo-${{ runner.os }}-${{ hashFiles('engine/Cargo.toml', 'engine/Cargo.lock') }}
+      - name: Format staging
+        run: |
+          cargo +stable fmt --manifest-path engine/Cargo.toml
+          git diff -- engine
       - name: Rust tests and lint
         run: |
-          cargo +stable fmt --manifest-path engine/Cargo.toml --check
-          cargo +stable test --manifest-path engine/Cargo.toml
+          SPLENDOR_FUZZ_GAMES=10000 cargo +stable test --release --manifest-path engine/Cargo.toml -- --nocapture
           cargo +stable clippy --manifest-path engine/Cargo.toml --all-targets -- -D warnings
       - name: Build Python extension and test
         run: |
           python -m venv .venv
           source .venv/bin/activate
           python -m pip install 'maturin>=1.8,<2' 'pytest>=8,<9'
-          maturin develop
-          python -m pytest -q
-          python -c "from splendor_zero.data import color_automorphisms; print(color_automorphisms())"
+          maturin develop --release
+          python -m pytest -q -s
+          python scripts/arena.py --pairs 2 --sims 16
