@@ -121,10 +121,8 @@ impl Game {
 
     fn advance(&mut self, cfg: Settings) -> Progress {
         loop {
-            if !self.search.done() {
-                if let Some(leaf) = self.search.request() {
-                    return Progress::Leaf(leaf);
-                }
+            if let Some(leaf) = self.search.request() {
+                return Progress::Leaf(leaf);
             }
             // request() may finish entirely through terminal backups.
             let (action, target) = self.search.result();

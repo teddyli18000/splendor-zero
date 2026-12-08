@@ -10,11 +10,12 @@ from splendor_zero.train import train_step
 
 
 @pytest.mark.parametrize("players", [2, 3, 4])
-def test_network_shapes_masks_and_relative_seats(players):
+@pytest.mark.parametrize("arch", [1, 2])
+def test_network_shapes_masks_and_relative_seats(players, arch):
     batch = GameBatch(players, [12, 14])
     obs, mask = batch.observations()
     obs, mask = torch.tensor(obs), torch.tensor(mask)
-    model = SetAttention(ModelConfig(32, 1, 4)).eval()
+    model = SetAttention(ModelConfig(32, 1, 4, arch)).eval()
     with torch.no_grad():
         logits, value, turns, margin = model(obs, mask)
         assert logits.shape == (2, 149)
@@ -39,7 +40,8 @@ def test_network_shapes_masks_and_relative_seats(players):
         torch.testing.assert_close(model(swapped, swapped_mask)[0], expected, atol=2e-5, rtol=1e-5)
 
 
-def test_hidden_reserve_is_not_an_input():
+@pytest.mark.parametrize("arch", [1, 2])
+def test_hidden_reserve_is_not_an_input(arch):
     game = GameBatch(2, [7])
     game.step([27])
     obs, mask = game.observations()
@@ -48,7 +50,8 @@ def test_hidden_reserve_is_not_an_input():
     altered[:, 34+103] = 10
     model = SetAttention(ModelConfig(32, 1, 4)).eval()
     with torch.no_grad():
-        torch.testing.assert_close(model(obs, mask)[0], model(altered, mask)[0])
+        for expected, actual in zip(model(obs, mask), model(altered, mask)):
+            torch.testing.assert_close(actual, expected)
 
 
 def test_batch_search_and_replay_training():

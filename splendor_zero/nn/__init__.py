@@ -159,7 +159,7 @@ class SetAttention(nn.Module):
             visible = visible & live[:, :, None] & (tier != 0)
             visible_ids = torch.where(visible, ids, 255).long()
             tactical, _ = card_shortfalls(self.costs[visible_ids], blocks[:, :, None, :])
-            extra = torch.cat((tactical, tactical.new_zeros(b, 4, 3, 2)), -1)
+            extra = torch.cat((tactical, tactical.new_zeros((b, 4, 3, 2))), -1)
             reserve_feats = torch.cat((reserve_feats, extra * visible[..., None]), -1)
         reserve_tokens = self.card_encoder(reserve_feats).reshape(b, 12, -1)
 
