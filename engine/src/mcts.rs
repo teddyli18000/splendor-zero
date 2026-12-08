@@ -235,6 +235,7 @@ pub struct Search {
     root: ActorObservation,
     nodes: HashMap<ActorObservation, Node>,
     rng: Rng,
+    world_seed: Option<u64>,
     mode: Mode,
     config: Config,
     budget: u32,
@@ -251,6 +252,7 @@ impl Search {
             root,
             nodes: HashMap::new(),
             rng: Rng(seed),
+            world_seed: None,
             mode,
             config,
             budget,
@@ -259,6 +261,18 @@ impl Search {
             pending: None,
             path: Vec::new(),
         }
+    }
+
+    pub fn with_crn(mut self, enabled: bool) -> Self {
+        if enabled {
+            // Domain-separated from Gumbel and environment streams.
+            self.world_seed = Some(Rng(self.rng.0 ^ 0xd1b54a32d192ed03).next_u64());
+        }
+        self
+    }
+
+    fn paired_seed(base: u64, visit: u32) -> u64 {
+        Rng(base.wrapping_add(u64::from(visit).wrapping_mul(0x9e3779b97f4a7c15))).next_u64()
     }
 
     pub fn done(&self) -> bool {
@@ -283,7 +297,20 @@ impl Search {
             if deadline.is_some_and(|d| Instant::now() >= d) {
                 return None;
             }
-            let mut world = WorldState::determinize(&self.root, &mut self.rng);
+            // Select the root action before drawing chance. Each edge's j-th
+            // visit sees the same j-th independent world, regardless of queue order.
+            let root_node = &self.nodes[&self.root];
+            let root_index = if self.mode == Mode::Gumbel {
+                self.halving.as_mut().unwrap().next(root_node, self.budget - self.completed)
+            } else {
+                root_node.select(self.mode, self.config)
+            };
+            let mut world = if let Some(base) = self.world_seed {
+                let mut rng = Rng(Self::paired_seed(base, root_node.edges[root_index].visits));
+                WorldState::determinize(&self.root, &mut rng)
+            } else {
+                WorldState::determinize(&self.root, &mut self.rng)
+            };
             loop {
                 if let Some(outcome) = world.outcome() {
                     let values =
@@ -296,11 +323,8 @@ impl Search {
                     self.pending = Some(o);
                     return self.pending.clone();
                 };
-                let i = if self.path.is_empty() && self.mode == Mode::Gumbel {
-                    self.halving
-                        .as_mut()
-                        .unwrap()
-                        .next(node, self.budget - self.completed)
+                let i = if self.path.is_empty() {
+                    root_index
                 } else {
                     node.select(self.mode, self.config)
                 };
@@ -339,6 +363,10 @@ impl Search {
             edge.sum += absolute[o.actor];
         }
         self.completed += 1;
+    }
+
+    pub(crate) fn remaining(&self) -> u32 {
+        self.budget - self.completed
     }
 
     pub(crate) fn root_stats(&self) -> Option<Vec<(u8, u32, f32, f32)>> {
@@ -502,5 +530,50 @@ mod tests {
             node.edges[0].sum += 0.5;
         }
         assert_eq!(h.winner(&node), 0);
+    }
+}
+
+#[cfg(test)]
+mod crn_tests {
+    use super::*;
+
+    #[test]
+    fn paired_seed_is_indexed_by_edge_visit_not_simulation() {
+        let base = 42;
+        let mut visits = [0; 3];
+        let mut sequence = [Vec::new(), Vec::new(), Vec::new()];
+        for a in [0, 1, 2, 1, 0, 0, 2, 1, 2] {
+            sequence[a].push(Search::paired_seed(base, visits[a]));
+            visits[a] += 1;
+        }
+        assert_eq!(sequence[0], sequence[1]);
+        assert_eq!(sequence[1], sequence[2]);
+        assert_ne!(sequence[0][0], sequence[0][1]);
+        assert_ne!(sequence[0][0], Search::paired_seed(43, 0));
+    }
+
+    #[test]
+    fn same_observation_ignores_actual_hidden_world() {
+        let mut world = WorldState::new(2, 7);
+        world.apply_legal(27);
+        let obs = world.observation();
+        let a = WorldState::determinize(&obs, &mut Rng(8));
+        let b = WorldState::determinize(&obs, &mut Rng(9));
+        assert_ne!(format!("{a:?}"), format!("{b:?}"));
+        assert_eq!(a.observation(), b.observation());
+        for mode in [Mode::Gumbel, Mode::Puct] {
+            let mut a = Search::new(a.observation(), 17, mode, 42, Config::default()).with_crn(true);
+            let mut b = Search::new(b.observation(), 17, mode, 42, Config::default()).with_crn(true);
+            loop {
+                let leaf = a.request();
+                assert_eq!(leaf, b.request());
+                if leaf.is_none() { break; }
+                let logits = std::array::from_fn(|i| -(i as f32) / 100.0);
+                a.accept(&logits, [0.5, 0.5, 0.0, 0.0]);
+                b.accept(&logits, [0.5, 0.5, 0.0, 0.0]);
+            }
+            assert_eq!(a.result(), b.result());
+            assert_eq!(a.root_stats().unwrap().iter().map(|e| e.1).sum::<u32>(), 17);
+        }
     }
 }

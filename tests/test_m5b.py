@@ -31,7 +31,7 @@ def test_checkpoint_agent_and_partial_search(tmp_path):
     model = SetAttention(ModelConfig(32, 1, 4, 1))
     path = tmp_path / "legacy.pt"
     torch.save(dict(config=dict(d_model=32, layers=1, heads=4), model=model.state_dict()), path)
-    agent = SplendorAgent.from_checkpoint(path, seconds=1.0, trees=2, sims_per_tree=2)
+    agent = SplendorAgent.from_checkpoint(path, seconds=1.0, trees=2, sims_per_tree=2, early_stop=False)
     obs, mask = GameBatch(2, [42]).observations()
     agent.warmup(obs[0], mask[0])
     action = agent.choose(obs[0], mask[0])

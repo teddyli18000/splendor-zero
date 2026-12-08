@@ -4,6 +4,7 @@ pub mod batch_search;
 pub mod bots;
 pub mod catalog;
 pub mod deployment;
+pub mod endgame;
 pub mod game;
 pub mod mcts;
 pub mod pool;
@@ -102,7 +103,7 @@ impl GameBatch {
         }
     }
 
-    #[pyo3(signature = (indices, budgets, seeds, mode, options=None))]
+    #[pyo3(signature = (indices, budgets, seeds, mode, options=None, crn=false))]
     fn search(
         &self,
         indices: Vec<usize>,
@@ -110,6 +111,7 @@ impl GameBatch {
         seeds: Vec<u64>,
         mode: &str,
         options: Option<batch_search::SearchOptions>,
+        crn: bool,
     ) -> PyResult<batch_search::SearchBatch> {
         let roots = indices
             .into_iter()
@@ -120,7 +122,7 @@ impl GameBatch {
                     .ok_or_else(|| PyValueError::new_err("game index out of range"))
             })
             .collect::<PyResult<Vec<_>>>()?;
-        batch_search::SearchBatch::new(roots, budgets, seeds, mode, options)
+        batch_search::SearchBatch::new(roots, budgets, seeds, mode, options, crn)
     }
 
     fn baseline(&self, py: Python<'_>, index: usize, seed: u64, sims: u32) -> PyResult<u8> {
@@ -150,14 +152,22 @@ impl GameBatch {
 }
 
 #[pyfunction]
+#[pyo3(signature = (row, budgets, seeds, crn=false))]
 fn observation_search(
     row: &[u8],
     budgets: Vec<u32>,
     seeds: Vec<u64>,
+    crn: bool,
 ) -> PyResult<batch_search::SearchBatch> {
     let obs = deployment::decode(row).map_err(PyValueError::new_err)?;
     let roots = vec![obs; seeds.len()];
-    batch_search::SearchBatch::new(roots, budgets, seeds, "puct", None)
+    batch_search::SearchBatch::new(roots, budgets, seeds, "puct", None, crn)
+}
+
+#[pyfunction]
+fn observation_endgame(row: &[u8]) -> PyResult<Option<u8>> {
+    let obs = deployment::decode(row).map_err(PyValueError::new_err)?;
+    Ok(endgame::proven_win(&obs))
 }
 
 #[pyfunction]
@@ -199,6 +209,7 @@ fn _engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(play_match, m)?)?;
     m.add_function(wrap_pyfunction!(observation_search, m)?)?;
     m.add_function(wrap_pyfunction!(observation_mask, m)?)?;
+    m.add_function(wrap_pyfunction!(observation_endgame, m)?)?;
     m.add_function(wrap_pyfunction!(observation_baseline, m)?)?;
     m.add_function(wrap_pyfunction!(solo_turns, m)?)?;
     m.add_class::<GameBatch>()?;

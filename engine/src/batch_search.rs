@@ -26,6 +26,7 @@ impl SearchBatch {
         seeds: Vec<u64>,
         mode: &str,
         options: Option<SearchOptions>,
+        crn: bool,
     ) -> PyResult<Self> {
         let mode = match mode {
             "gumbel" => Mode::Gumbel,
@@ -80,7 +81,7 @@ impl SearchBatch {
                             max_considered: m,
                             gumbel_scale,
                         },
-                    )
+                    ).with_crn(crn)
                 })
                 .collect(),
             pending: Vec::new(),
@@ -159,7 +160,8 @@ impl SearchBatch {
 
     /// Aggregate completed root visits across independent PUCT trees.
     /// Pending leaves are deliberately excluded; useful even before full budget.
-    fn partial_choice(&self) -> Option<(u8, u64)> {
+    #[pyo3(signature = (locked_only=false))]
+    fn partial_choice(&self, locked_only: bool) -> Option<(u8, u64)> {
         let mut visits = [0u64; ACTION_COUNT];
         let mut sums = [0.0f64; ACTION_COUNT];
         let mut priors = [0.0f64; ACTION_COUNT];
@@ -181,6 +183,12 @@ impl SearchBatch {
                 .then_with(|| sums[a].total_cmp(&sums[b]))
                 .then_with(|| priors[a].total_cmp(&priors[b]))
         })?;
+        if locked_only {
+            let second = (0..ACTION_COUNT).filter(|&i| legal[i] && i != best)
+                .map(|i| visits[i]).max().unwrap_or(0);
+            let remaining: u64 = self.searches.iter().map(|s| u64::from(s.remaining())).sum();
+            if visits[best] <= second + remaining { return None; }
+        }
         Some((best as u8, visits.iter().sum()))
     }
 

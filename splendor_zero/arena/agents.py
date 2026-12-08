@@ -6,6 +6,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
+from splendor_zero import _engine
 from splendor_zero.engine import GameBatch
 from splendor_zero.search import SearchConfig, evaluate_search
 from splendor_zero.train.selfplay import turn_number
@@ -28,10 +29,15 @@ class Neural:
     mode: str = "gumbel"
     bf16: bool = False
     config: SearchConfig = field(default_factory=lambda: SearchConfig(gumbel_scale=0.0))
+    endgame: bool = False
 
     def choose(self, decision, rng):
+        if self.endgame:
+            proven = _engine.observation_endgame(decision.obs.tobytes())
+            if proven is not None:
+                return proven
         search = decision.search(self.sims, int(rng.integers(0, 2**64, dtype=np.uint64)), self.mode,
-                                 self.config.native([self.config.max_considered_full]))
+                                 self.config.native([self.config.max_considered_full]), self.config.crn)
         actions, _ = evaluate_search(search, self.model, self.device, self.bf16)
         return int(actions[0])
 
@@ -75,7 +81,7 @@ def play(a, b, seed, agent_seeds, limit=400):
         start = perf_counter()
         decision = Decision(row, mask,
                             lambda seed, sims: batch._native.baseline(0, seed, sims),
-                            lambda sims, seed, mode, options=None: batch._native.search([0], [sims], [seed], mode, options))
+                            lambda sims, seed, mode, options=None, crn=False: batch._native.search([0], [sims], [seed], mode, options, crn))
         action = int(agents[seat].choose(decision, rngs[seat]))
         if not 0 <= action < len(mask) or not mask[action]:
             raise ValueError(f"agent returned illegal action {action}")
@@ -164,10 +170,22 @@ def paired_agents_batched(a, b, seeds, limit=400, bootstrap=2000, rng_seed=0):
                 continue
             start = perf_counter()
             if isinstance(agent, Neural):
+                if agent.endgame:
+                    remaining = []
+                    for i in indices:
+                        proven = _engine.observation_endgame(obs[i].tobytes())
+                        if proven is None:
+                            remaining.append(i)
+                        else:
+                            actions[i] = proven
+                            games[i]['seconds'][int(obs[i, 1])] += perf_counter() - start
+                    indices = remaining
+                    if not indices:
+                        continue
                 agent_seeds = [int(rngs[i][int(obs[i, 1])].integers(0, 2**64, dtype=np.uint64)) for i in indices]
                 search = batch._native.search(
                     indices, [agent.sims] * len(indices), agent_seeds, agent.mode,
-                    agent.config.native([agent.config.max_considered_full] * len(indices)))
+                    agent.config.native([agent.config.max_considered_full] * len(indices)), agent.config.crn)
                 choices, _ = evaluate_search(search, agent.model, agent.device, agent.bf16)
                 elapsed = perf_counter() - start
                 for i, action in zip(indices, choices):
@@ -180,7 +198,7 @@ def paired_agents_batched(a, b, seeds, limit=400, bootstrap=2000, rng_seed=0):
                     decision = Decision(
                         obs[i], masks[i],
                         lambda seed, sims: batch._native.baseline(i, seed, sims),
-                        lambda sims, seed, mode, options=None: batch._native.search([i], [sims], [seed], mode, options),
+                        lambda sims, seed, mode, options=None, crn=False: batch._native.search([i], [sims], [seed], mode, options, crn),
                     )
                     actions[i] = int(agent.choose(decision, rngs[i][seat]))
                     games[i]["seconds"][seat] += perf_counter() - start

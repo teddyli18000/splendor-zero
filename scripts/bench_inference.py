@@ -22,8 +22,13 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, default=400)
     parser.add_argument("--summary-only", action="store_true")
+    parser.add_argument("--crn", action="store_true")
+    parser.add_argument("--endgame", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--early-stop", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--cache-size", type=int, default=16384)
     args = parser.parse_args()
-    options = dict(seconds=args.seconds, trees=args.trees, sims_per_tree=args.sims_per_tree)
+    options = dict(seconds=args.seconds, trees=args.trees, sims_per_tree=args.sims_per_tree,
+                   crn=args.crn, endgame=args.endgame, early_stop=args.early_stop, cache_size=args.cache_size)
     agent = (SplendorAgent.from_onnx(args.model, provider=args.provider, **options) if args.onnx
              else SplendorAgent.from_checkpoint(args.model, device=args.device, bf16=args.bf16, **options))
     game = GameBatch(2, [args.seed])
@@ -61,6 +66,10 @@ def main():
                           overruns=sum(x > args.seconds for x in latencies),
                           simulations=sum(r["simulations"] for r in records),
                           microsteps=sum(len(r["microsteps"]) for r in records),
+                          cache_hits=agent.cache_hits, cache_misses=agent.cache_misses,
+                          cache_hit_rate=agent.cache_hits / max(1, agent.cache_hits + agent.cache_misses),
+                          proven_wins=sum(s['reason'] == 'proven_win' for r in records for s in r['microsteps']),
+                          locked_stops=sum(s['reason'] == 'locked_visits' for r in records for s in r['microsteps']),
                           records=None if args.summary_only else records)))
 
 

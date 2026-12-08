@@ -44,7 +44,7 @@ def _pool(model, replay, rng, games, players, fast, full, full_prob,
     pool = _engine.SelfPlayPool(players, seeds(rng, games), slots, (fast, full, full_prob),
                                limit, mode, (config.c_visit, config.c_scale, config.q_norm,
                                              config.max_considered_fast, config.max_considered_full,
-                                             config.gumbel_scale))
+                                             config.gumbel_scale), config.crn)
     completed = truncated = samples = full_samples = decisions = turns = 0
     entropy_sum = kl_sum = 0.0
     while True:
@@ -93,7 +93,7 @@ def _selfplay(model, replay, rng, device, games, players, fast, full,
 
         def make_search(part):
             return batch._native.search(active[part], budgets[part], search_seeds[part],
-                                        mode, config.native(candidates[part]))
+                                        mode, config.native(candidates[part]), crn=config.crn)
 
         if executor is not None and len(active) > 1:
             mid = (len(active) + 1) // 2
