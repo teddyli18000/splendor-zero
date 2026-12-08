@@ -301,7 +301,10 @@ impl Search {
             // visit sees the same j-th independent world, regardless of queue order.
             let root_node = &self.nodes[&self.root];
             let root_index = if self.mode == Mode::Gumbel {
-                self.halving.as_mut().unwrap().next(root_node, self.budget - self.completed)
+                self.halving
+                    .as_mut()
+                    .unwrap()
+                    .next(root_node, self.budget - self.completed)
             } else {
                 root_node.select(self.mode, self.config)
             };
@@ -559,15 +562,19 @@ mod crn_tests {
         let obs = world.observation();
         let a = WorldState::determinize(&obs, &mut Rng(8));
         let b = WorldState::determinize(&obs, &mut Rng(9));
-        assert_ne!(format!("{a:?}"), format!("{b:?}"));
+        assert_ne!(a, b);
         assert_eq!(a.observation(), b.observation());
         for mode in [Mode::Gumbel, Mode::Puct] {
-            let mut a = Search::new(a.observation(), 17, mode, 42, Config::default()).with_crn(true);
-            let mut b = Search::new(b.observation(), 17, mode, 42, Config::default()).with_crn(true);
+            let mut a =
+                Search::new(a.observation(), 17, mode, 42, Config::default()).with_crn(true);
+            let mut b =
+                Search::new(b.observation(), 17, mode, 42, Config::default()).with_crn(true);
             loop {
                 let leaf = a.request();
                 assert_eq!(leaf, b.request());
-                if leaf.is_none() { break; }
+                if leaf.is_none() {
+                    break;
+                }
                 let logits = std::array::from_fn(|i| -(i as f32) / 100.0);
                 a.accept(&logits, [0.5, 0.5, 0.0, 0.0]);
                 b.accept(&logits, [0.5, 0.5, 0.0, 0.0]);

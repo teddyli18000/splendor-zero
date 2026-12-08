@@ -263,6 +263,7 @@ impl SelfPlayPool {
 #[pymethods]
 impl SelfPlayPool {
     #[new]
+    #[allow(clippy::too_many_arguments)] // Preserve the Python constructor's existing arguments.
     #[pyo3(signature = (players, seeds, slots, budgets, limit, mode, options, crn=false))]
     fn new(
         players: usize,

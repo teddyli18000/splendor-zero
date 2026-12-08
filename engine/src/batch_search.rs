@@ -81,7 +81,8 @@ impl SearchBatch {
                             max_considered: m,
                             gumbel_scale,
                         },
-                    ).with_crn(crn)
+                    )
+                    .with_crn(crn)
                 })
                 .collect(),
             pending: Vec::new(),
@@ -184,10 +185,15 @@ impl SearchBatch {
                 .then_with(|| priors[a].total_cmp(&priors[b]))
         })?;
         if locked_only {
-            let second = (0..ACTION_COUNT).filter(|&i| legal[i] && i != best)
-                .map(|i| visits[i]).max().unwrap_or(0);
+            let second = (0..ACTION_COUNT)
+                .filter(|&i| legal[i] && i != best)
+                .map(|i| visits[i])
+                .max()
+                .unwrap_or(0);
             let remaining: u64 = self.searches.iter().map(|s| u64::from(s.remaining())).sum();
-            if visits[best] <= second + remaining { return None; }
+            if visits[best] <= second + remaining {
+                return None;
+            }
         }
         Some((best as u8, visits.iter().sum()))
     }
