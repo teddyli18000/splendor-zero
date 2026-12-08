@@ -68,7 +68,10 @@ impl Game {
         let mut config = cfg.config;
         config.max_considered = if full { cfg.full_m } else { cfg.fast_m };
         let budget = if full { cfg.full } else { cfg.fast };
-        (Search::new(root.clone(), budget, cfg.mode, rng.next_u64(), config), full)
+        (
+            Search::new(root.clone(), budget, cfg.mode, rng.next_u64(), config),
+            full,
+        )
     }
 
     fn new(id: usize, seed: u64, cfg: Settings) -> Self {
@@ -77,8 +80,16 @@ impl Game {
         let root = world.observation();
         let (search, full) = Self::make_search(&root, &mut rng, cfg);
         Self {
-            id, world, rng, root, search, full, trajectory: Vec::new(),
-            full_samples: 0, entropy: 0.0, kl: 0.0,
+            id,
+            world,
+            rng,
+            root,
+            search,
+            full,
+            trajectory: Vec::new(),
+            full_samples: 0,
+            entropy: 0.0,
+            kl: 0.0,
         }
     }
 
@@ -91,8 +102,13 @@ impl Game {
             for step in self.trajectory.drain(..) {
                 let actor = step.obs[1] as usize;
                 let before = u32::from_le_bytes(step.obs[4..8].try_into().unwrap());
-                let other = scores.iter().enumerate().filter(|(i, _)| *i != actor)
-                    .map(|(_, &s)| s).max().unwrap();
+                let other = scores
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != actor)
+                    .map(|(_, &s)| s)
+                    .max()
+                    .unwrap();
                 bytes.extend(step.obs);
                 bytes.extend(step.mask);
                 let full = step.policy.is_some();
@@ -101,7 +117,11 @@ impl Game {
                     bytes.extend(x.to_le_bytes());
                 }
                 for i in 0..4 {
-                    let v = if i < cfg.players { outcome[(actor + i) % cfg.players] as f32 } else { 0.0 };
+                    let v = if i < cfg.players {
+                        outcome[(actor + i) % cfg.players] as f32
+                    } else {
+                        0.0
+                    };
                     bytes.extend(v.to_le_bytes());
                 }
                 bytes.extend(((turns - before) as f32).to_le_bytes());
@@ -111,8 +131,14 @@ impl Game {
             bytes
         });
         Completed {
-            id: self.id, turns, decisions,
-            full_samples: if records.is_some() { self.full_samples } else { 0 },
+            id: self.id,
+            turns,
+            decisions,
+            full_samples: if records.is_some() {
+                self.full_samples
+            } else {
+                0
+            },
             entropy: if records.is_some() { self.entropy } else { 0.0 },
             kl: if records.is_some() { self.kl } else { 0.0 },
             records,
@@ -132,8 +158,14 @@ impl Game {
                 self.kl += f64::from(kl);
                 self.full_samples += 1;
                 Some(Box::new(target))
-            } else { None };
-            self.trajectory.push(Move { obs: self.root.encode(), mask: self.root.mask(), policy });
+            } else {
+                None
+            };
+            self.trajectory.push(Move {
+                obs: self.root.encode(),
+                mask: self.root.mask(),
+                policy,
+            });
             self.world.apply_legal(action);
             let outcome = self.world.outcome();
             if outcome.is_some() || self.world.turns() >= cfg.limit {
@@ -158,13 +190,25 @@ pub struct SelfPlayPool {
 impl SelfPlayPool {
     fn build(cfg: Settings, seeds: Vec<u64>, slots: usize) -> Self {
         let next = slots.min(seeds.len());
-        let slots = (0..next).map(|id| Some(Game::new(id, seeds[id], cfg))).collect();
-        Self { cfg, seeds, next, slots, pending: Vec::new(), completed: Vec::new() }
+        let slots = (0..next)
+            .map(|id| Some(Game::new(id, seeds[id], cfg)))
+            .collect();
+        Self {
+            cfg,
+            seeds,
+            next,
+            slots,
+            pending: Vec::new(),
+            completed: Vec::new(),
+        }
     }
 
     fn collect(&mut self) -> Vec<(usize, ActorObservation)> {
         let cfg = self.cfg;
-        let progress: Vec<_> = self.slots.par_iter_mut().enumerate()
+        let progress: Vec<_> = self
+            .slots
+            .par_iter_mut()
+            .enumerate()
             .filter_map(|(i, slot)| slot.as_mut().map(|g| (i, g.advance(cfg))))
             .collect();
         let mut leaves = Vec::with_capacity(progress.len());
@@ -178,10 +222,14 @@ impl SelfPlayPool {
                         let id = self.next;
                         self.next += 1;
                         let mut new = Game::new(id, self.seeds[id], cfg);
-                        let Progress::Leaf(leaf) = new.advance(cfg) else { unreachable!() };
+                        let Progress::Leaf(leaf) = new.advance(cfg) else {
+                            unreachable!()
+                        };
                         leaves.push((i, leaf));
                         Some(new)
-                    } else { None };
+                    } else {
+                        None
+                    };
                 }
             }
         }
@@ -191,24 +239,38 @@ impl SelfPlayPool {
 
     fn submit(&mut self, responses: Vec<(Policy, Values)>) {
         let mut responses = self.pending.drain(..).zip(responses).peekable();
-        let aligned: Vec<_> = (0..self.slots.len()).map(|i| {
-            if responses.peek().is_some_and(|(j, _)| *j == i) {
-                Some(responses.next().unwrap().1)
-            } else { None }
-        }).collect();
-        self.slots.par_iter_mut().zip(aligned).for_each(|(slot, response)| {
-            if let Some((policy, value)) = response {
-                slot.as_mut().unwrap().search.accept(&policy, value);
-            }
-        });
+        let aligned: Vec<_> = (0..self.slots.len())
+            .map(|i| {
+                if responses.peek().is_some_and(|(j, _)| *j == i) {
+                    Some(responses.next().unwrap().1)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.slots
+            .par_iter_mut()
+            .zip(aligned)
+            .for_each(|(slot, response)| {
+                if let Some((policy, value)) = response {
+                    slot.as_mut().unwrap().search.accept(&policy, value);
+                }
+            });
     }
 }
 
 #[pymethods]
 impl SelfPlayPool {
     #[new]
-    fn new(players: usize, seeds: Vec<u64>, slots: usize, budgets: (u32, u32, f64), limit: u32,
-           mode: &str, options: (f32, f32, String, usize, usize, f32)) -> PyResult<Self> {
+    fn new(
+        players: usize,
+        seeds: Vec<u64>,
+        slots: usize,
+        budgets: (u32, u32, f64),
+        limit: u32,
+        mode: &str,
+        options: (f32, f32, String, usize, usize, f32),
+    ) -> PyResult<Self> {
         let (fast, full, full_prob) = budgets;
         let (c_visit, c_scale, q_norm, fast_m, full_m, gumbel_scale) = options;
         let mode = match mode {
@@ -216,20 +278,47 @@ impl SelfPlayPool {
             "puct" => Mode::Puct,
             _ => return Err(PyValueError::new_err("unknown search mode")),
         };
-        if !(2..=4).contains(&players) || seeds.is_empty() || slots == 0 || fast == 0 || full == 0
-            || limit == 0 || !(0.0..=1.0).contains(&full_prob)
-            || fast_m == 0 || full_m == 0 || !matches!(q_norm.as_str(), "none" | "minmax")
-            || ![c_visit, c_scale, gumbel_scale].iter().all(|x| x.is_finite() && *x >= 0.0) {
+        if !(2..=4).contains(&players)
+            || seeds.is_empty()
+            || slots == 0
+            || fast == 0
+            || full == 0
+            || limit == 0
+            || !(0.0..=1.0).contains(&full_prob)
+            || fast_m == 0
+            || full_m == 0
+            || !matches!(q_norm.as_str(), "none" | "minmax")
+            || ![c_visit, c_scale, gumbel_scale]
+                .iter()
+                .all(|x| x.is_finite() && *x >= 0.0)
+        {
             return Err(PyValueError::new_err("invalid pool configuration"));
         }
-        let cfg = Settings { players, fast, full, full_prob, limit, mode, fast_m, full_m,
-            config: Config { c_visit, c_scale, q_norm: q_norm == "minmax", max_considered: full_m, gumbel_scale } };
+        let cfg = Settings {
+            players,
+            fast,
+            full,
+            full_prob,
+            limit,
+            mode,
+            fast_m,
+            full_m,
+            config: Config {
+                c_visit,
+                c_scale,
+                q_norm: q_norm == "minmax",
+                max_considered: full_m,
+                gumbel_scale,
+            },
+        };
         Ok(Self::build(cfg, seeds, slots))
     }
 
     fn request(&mut self, py: Python<'_>) -> PyResult<Requests> {
         if !self.pending.is_empty() {
-            return Err(PyValueError::new_err("submit outstanding leaf evaluations first"));
+            return Err(PyValueError::new_err(
+                "submit outstanding leaf evaluations first",
+            ));
         }
         let leaves = py.allow_threads(|| self.collect());
         let mut rows = Vec::with_capacity(leaves.len() * OBS_SIZE);
@@ -238,7 +327,11 @@ impl SelfPlayPool {
             rows.extend(o.encode());
             masks.extend(o.mask());
         }
-        Ok((self.pending.clone(), PyBytes::new(py, &rows).unbind(), PyBytes::new(py, &masks).unbind()))
+        Ok((
+            self.pending.clone(),
+            PyBytes::new(py, &rows).unbind(),
+            PyBytes::new(py, &masks).unbind(),
+        ))
     }
 
     fn accept(&mut self, py: Python<'_>, logits: &[u8], values: &[u8]) -> PyResult<()> {
@@ -248,10 +341,20 @@ impl SelfPlayPool {
     }
 
     fn drain(&mut self, py: Python<'_>) -> Vec<CompletedRow> {
-        self.completed.drain(..).map(|g| {
-            (g.id, g.turns, g.decisions, g.full_samples, g.entropy, g.kl,
-             g.records.map(|bytes| PyBytes::new(py, &bytes).unbind()))
-        }).collect()
+        self.completed
+            .drain(..)
+            .map(|g| {
+                (
+                    g.id,
+                    g.turns,
+                    g.decisions,
+                    g.full_samples,
+                    g.entropy,
+                    g.kl,
+                    g.records.map(|bytes| PyBytes::new(py, &bytes).unbind()),
+                )
+            })
+            .collect()
     }
 }
 
@@ -260,17 +363,34 @@ mod tests {
     use super::*;
 
     fn run(slots: usize, limit: u32) -> Vec<Completed> {
-        let cfg = Settings { players: 2, fast: 2, full: 4, full_prob: 0.25, limit,
-            mode: Mode::Gumbel, config: Config::default(), fast_m: 2, full_m: 4 };
+        let cfg = Settings {
+            players: 2,
+            fast: 2,
+            full: 4,
+            full_prob: 0.25,
+            limit,
+            mode: Mode::Gumbel,
+            config: Config::default(),
+            fast_m: 2,
+            full_m: 4,
+        };
         let mut pool = SelfPlayPool::build(cfg, vec![42, 43, 44, 45, 46], slots);
         let mut finished = Vec::new();
         loop {
             let leaves = pool.collect();
             finished.append(&mut pool.completed);
-            if leaves.is_empty() { break; }
-            let responses = leaves.iter().map(|_| {
-                (std::array::from_fn(|i| -(i as f32) / 100.0), [0.5, 0.5, 0.0, 0.0])
-            }).collect();
+            if leaves.is_empty() {
+                break;
+            }
+            let responses = leaves
+                .iter()
+                .map(|_| {
+                    (
+                        std::array::from_fn(|i| -(i as f32) / 100.0),
+                        [0.5, 0.5, 0.0, 0.0],
+                    )
+                })
+                .collect();
             pool.submit(responses);
         }
         finished.sort_by_key(|g| g.id);
