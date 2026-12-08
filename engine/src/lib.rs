@@ -5,6 +5,7 @@ pub mod bots;
 pub mod catalog;
 pub mod game;
 pub mod mcts;
+pub mod pool;
 pub mod rng;
 
 use pyo3::exceptions::PyValueError;
@@ -173,6 +174,7 @@ fn _engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(solo_turns, m)?)?;
     m.add_class::<GameBatch>()?;
     m.add_class::<batch_search::SearchBatch>()?;
+    m.add_class::<pool::SelfPlayPool>()?;
     m.add("OBS_SIZE", OBS_SIZE)?;
     m.add("ACTION_COUNT", ACTION_COUNT)?;
     Ok(())

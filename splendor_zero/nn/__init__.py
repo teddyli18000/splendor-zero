@@ -14,6 +14,11 @@ class ModelConfig:
     d_model: int = 192
     layers: int = 4
     heads: int = 6
+    arch_version: int = 1
+
+    @classmethod
+    def from_checkpoint(cls, config):
+        return cls(**config)
 
 
 def card_table():
@@ -44,6 +49,35 @@ def relative_players(obs):
     return blocks, slots[None, :] < n[:, None]
 
 
+def card_shortfalls(cost, blocks):
+    """Integer deficits before gold, then total deficit after shared gold."""
+    colored = (cost - blocks[..., 6:11].long() - blocks[..., :5].long()).clamp_min(0)
+    total = (colored.sum(-1) - blocks[..., 5].long()).clamp_min(0)
+    return torch.cat((colored.float() / 7, total[..., None].float() / 35,
+                      (total == 0)[..., None].float()), -1), total
+
+
+def opponent_features(total, live):
+    minimum = total.masked_fill(~live, 100).amin(-1)
+    return torch.stack((minimum.float() / 35, (minimum == 0).float()), -1)
+
+
+def deck_features(obs, blocks, live, visible_ids, groups):
+    """Composition of actor-unknown candidates, not actual hidden deck."""
+    b = obs.shape[0]
+    known = ((blocks[..., 13:103] != 0) & live[..., None]).any(1)
+    ids = torch.cat((obs[:, 22:34].long(), visible_ids.reshape(b, 12).long()), -1)
+    # 255 is a sentinel; use slot 90 for missing/unknown cards.
+    indices = ids.clamp_max(90)
+    seen = torch.zeros(b, 91, device=obs.device, dtype=torch.bool)
+    seen.scatter_(1, indices, True)
+    unknown = ~(known | seen[:, :90])
+    counts = (unknown.float() @ groups).reshape(b, 3, 7)
+    # Each tier has five colors, high-points, and total count.
+    proportions = counts[..., :6] / counts[..., 6:7].clamp_min(1)
+    return (proportions * (obs[:, 14:17] != 0)[..., None]).reshape(b, 18)
+
+
 class SetAttention(nn.Module):
     def __init__(self, config=ModelConfig()):
         super().__init__()
@@ -52,10 +86,28 @@ class SetAttention(nn.Module):
         self.register_buffer("cards", card_table(), persistent=False)
         self.register_buffer("nobles", noble_table(), persistent=False)
         self.register_buffer("seat_eye", torch.eye(4), persistent=False)
-        self.card_encoder = nn.Sequential(nn.Linear(19, d), nn.GELU(), nn.Linear(d, d))
-        self.noble_encoder = nn.Sequential(nn.Linear(6, d), nn.GELU(), nn.Linear(d, d))
+        v2 = config.arch_version == 2
+        if config.arch_version not in (1, 2):
+            raise ValueError("unknown architecture version")
+        if v2:
+            costs = torch.zeros(256, 5, dtype=torch.long)
+            reqs = torch.zeros(256, 5, dtype=torch.long)
+            groups = torch.zeros(90, 21)
+            for i, (tier, bonus, points, cost) in enumerate(CARDS):
+                costs[i] = torch.tensor(cost)
+                offset = (tier - 1) * 7
+                groups[i, offset + bonus] = 1
+                groups[i, offset + 5] = float(points >= 3)
+                groups[i, offset + 6] = 1
+            for i, (_, req) in enumerate(NOBLES):
+                reqs[i] = torch.tensor(req)
+            self.register_buffer("costs", costs, persistent=False)
+            self.register_buffer("requirements", reqs, persistent=False)
+            self.register_buffer("deck_groups", groups, persistent=False)
+        self.card_encoder = nn.Sequential(nn.Linear(19 + (9 if v2 else 0), d), nn.GELU(), nn.Linear(d, d))
+        self.noble_encoder = nn.Sequential(nn.Linear(6 + (4 if v2 else 0), d), nn.GELU(), nn.Linear(d, d))
         self.player_encoder = nn.Sequential(nn.Linear(18, d), nn.GELU(), nn.Linear(d, d))
-        self.global_encoder = nn.Sequential(nn.Linear(16, d), nn.GELU(), nn.Linear(d, d))
+        self.global_encoder = nn.Sequential(nn.Linear(16 + (18 if v2 else 0), d), nn.GELU(), nn.Linear(d, d))
         layer = nn.TransformerEncoderLayer(
             d, config.heads, dim_feedforward=4*d, dropout=0,
             activation="gelu", batch_first=True, norm_first=True,
@@ -83,22 +135,45 @@ class SetAttention(nn.Module):
         board = self.cards[board_ids]
         board_owner = board.new_zeros((b, 12, 6))
         board_owner[:, :, 0] = 1  # public board, not a seat
-        board = self.card_encoder(torch.cat((board, board_owner), dim=-1))
+        board_feats = torch.cat((board, board_owner), dim=-1)
+        if self.config.arch_version == 2:
+            tactical, total = card_shortfalls(self.costs[board_ids][:, :, None, :], blocks[:, None, :, :])
+            opponent = opponent_features(total[..., 1:], live[:, None, 1:])
+            extra = torch.cat((tactical[:, :, 0], opponent), -1)
+            board_feats = torch.cat((board_feats, extra * (board_ids != 255)[..., None]), -1)
+        board = self.card_encoder(board_feats)
 
         reserves = blocks[:, :, 103:112].reshape(b, 4, 3, 3)
         ids, tier, hidden = reserves.unbind(-1)
         # The ABI provides 255 for an opponent blind reservation. Explicitly
         # suppress the ID here too, even if an input caller populated it.
         visible = (ids != 255) & ((hidden == 0) | (self.seat_eye[0, :, None] == 1))
-        feats = self.cards[torch.where(visible, ids, 255).long()].clone()
+        visible_ids = torch.where(visible, ids, 255).long()
+        feats = self.cards[visible_ids].clone()
         feats[..., 10] = tier.float() / 3
         owners = feats.new_zeros((b, 4, 3, 6))
         owners[..., 1:5] = self.seat_eye[None, :, None, :]
         owners[..., 5] = hidden.float()
-        reserve_tokens = self.card_encoder(torch.cat((feats, owners), -1)).reshape(b, 12, -1)
+        reserve_feats = torch.cat((feats, owners), -1)
+        if self.config.arch_version == 2:
+            visible = visible & live[:, :, None] & (tier != 0)
+            visible_ids = torch.where(visible, ids, 255).long()
+            tactical, _ = card_shortfalls(self.costs[visible_ids], blocks[:, :, None, :])
+            extra = torch.cat((tactical, tactical.new_zeros((b, 4, 3, 2))), -1)
+            reserve_feats = torch.cat((reserve_feats, extra * visible[..., None]), -1)
+        reserve_tokens = self.card_encoder(reserve_feats).reshape(b, 12, -1)
 
         noble_ids = obs[:, 17:22].long()
-        noble = self.noble_encoder(self.nobles[noble_ids])
+        noble_feats = self.nobles[noble_ids]
+        if self.config.arch_version == 2:
+            missing = (self.requirements[noble_ids][:, :, None, :] -
+                       blocks[:, None, :, 6:11].long()).clamp_min(0).sum(-1)
+            own = missing[..., 0]
+            opponent = missing[..., 1:].masked_fill(~live[:, None, 1:], 100).amin(-1)
+            extra = torch.stack((own.float()/20, (own == 0).float(),
+                                 opponent.float()/20, (opponent == 0).float()), -1)
+            noble_feats = torch.cat((noble_feats, extra * (noble_ids != 255)[..., None]), -1)
+        noble = self.noble_encoder(noble_feats)
         p = blocks[:, :, :13].float()
         p = torch.cat((
             p[..., :6] / 10, p[..., 6:11] / 18,
@@ -114,6 +189,8 @@ class SetAttention(nn.Module):
             obs[:, 3:4].float(), turn[:, None].float() / 100,
             obs[:, 0:1].float() / 4,
         ), -1)
+        if self.config.arch_version == 2:
+            glob = torch.cat((glob, deck_features(obs, blocks, live, visible_ids, self.deck_groups)), -1)
         global_token = self.global_encoder(glob).unsqueeze(1)
         tokens = torch.cat((global_token, board, reserve_tokens, noble, players), 1)
         padding = torch.cat((

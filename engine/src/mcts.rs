@@ -333,6 +333,10 @@ impl Search {
     /// Entropy and KL(target || root network prior), before replay quantization.
     pub fn policy_metrics(&self) -> (f32, f32) {
         let (_, target) = self.result();
+        self.policy_metrics_for(&target)
+    }
+
+    pub(crate) fn policy_metrics_for(&self, target: &Policy) -> (f32, f32) {
         let node = &self.nodes[&self.root];
         let max = node
             .edges

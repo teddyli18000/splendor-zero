@@ -11,7 +11,7 @@ import torch
 
 from splendor_zero.arena.agents import Baseline, Neural, paired_agents_batched
 from splendor_zero.nn import ModelConfig, SetAttention
-from splendor_zero.search import SearchConfig
+from splendor_zero.search import SearchConfig, LeafEvaluator
 from splendor_zero.train import fresh_value_ce, train_step
 from splendor_zero.train.checkpoints import Checkpoints
 from splendor_zero.train.schedule import ReplayBudget, lr_scheduler, restore_scheduler
@@ -25,7 +25,10 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--iterations", type=int, default=100)
-    parser.add_argument("--games", type=int, default=256)
+    parser.add_argument("--games", type=int, default=1024)
+    parser.add_argument("--pool-slots", type=int, default=256, help="0 selects the synchronous reference path")
+    parser.add_argument("--arch-version", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--compile", action="store_true", help="compile fixed-size self-play inference")
     parser.add_argument("--players", type=int, choices=(2, 3, 4), default=2)
     parser.add_argument("--fast", type=int, default=16)
     parser.add_argument("--full", type=int, default=128)
@@ -34,8 +37,8 @@ def main():
     parser.add_argument("--capacity", type=int, default=200_000)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--replay-ratio", type=float, default=1.0)
-    parser.add_argument("--value-weight", type=float, default=0.25)
-    parser.add_argument("--value-smoothing", type=float, default=0.05)
+    parser.add_argument("--value-weight", type=float, default=0.5)
+    parser.add_argument("--value-smoothing", type=float, default=0.02)
     parser.add_argument("--warmup-games", type=int, default=256)
     parser.add_argument("--weight-decay", type=float, default=0.01)
     parser.add_argument("--lr-warmup-steps", type=int, default=0)
@@ -51,7 +54,7 @@ def main():
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--limit", type=int, default=200)
     parser.add_argument("--arena-limit", type=int, default=400)
-    parser.add_argument("--double-buffer", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--double-buffer", action=argparse.BooleanOptionalAction, default=False)
     parser.add_argument("--keep-last", type=int, default=3)
     parser.add_argument("--arena-every", type=int, default=5)
     parser.add_argument("--arena-pairs", type=int, default=16)
@@ -60,7 +63,7 @@ def main():
     parser.add_argument("--arena-seed", type=int, default=900_000_000)
     parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--output", type=Path, default=Path("runs/m4"))
+    parser.add_argument("--output", type=Path, default=Path("runs/m5a"))
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--replay-path", type=Path)
     args = parser.parse_args()
@@ -69,7 +72,8 @@ def main():
         args.capacity, args.batch_size, args.warmup_games = 4096, 128, 8
         args.lr_warmup_steps, args.lr_cosine_steps = 2, 10
         args.full_prob, args.limit = 0.5, 200
-        args.double_buffer = True if args.double_buffer is None else args.double_buffer
+        args.pool_slots = 2
+        args.double_buffer = False
         args.keep_last = 1
         args.arena_every, args.arena_pairs, args.arena_sims = 1, 1, 2
         torch.set_num_threads(1)
@@ -87,6 +91,10 @@ def main():
     if not (np.isfinite(args.value_weight) and args.value_weight >= 0
             and 0 <= args.value_smoothing <= 1 and 0 < args.min_lr_ratio <= 1):
         parser.error("invalid value weight, smoothing or minimum LR ratio")
+    if args.pool_slots < 0 or (args.pool_slots and args.double_buffer):
+        parser.error("double-buffer requires --pool-slots 0; pool-slots must be nonnegative")
+    if args.compile and (args.device == "cpu" or args.eval_only):
+        parser.error("--compile requires CUDA self-play")
     if args.eval_only and not args.resume:
         parser.error("--eval-only requires --resume checkpoint")
     device = torch.device(args.device)
@@ -94,10 +102,10 @@ def main():
         parser.error("--bf16 requires CUDA")
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    config = ModelConfig(32, 1, 4) if args.smoke else ModelConfig()
+    config = ModelConfig(32, 1, 4, args.arch_version) if args.smoke else ModelConfig(arch_version=args.arch_version)
     checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
     if checkpoint:
-        config = ModelConfig(**checkpoint["config"])
+        config = ModelConfig.from_checkpoint(checkpoint["config"])
     model = SetAttention(config).to(device)
     search_config = SearchConfig(args.c_visit, args.c_scale, args.q_norm,
                                  args.max_considered_fast, args.max_considered_full,
@@ -144,14 +152,18 @@ def main():
     replay = Replay(args.capacity, args.replay_path)
     budget = ReplayBudget(args.replay_ratio, args.warmup_games)
     total_updates = 0
+    evaluator = LeafEvaluator(model, device, args.bf16,
+                              min(args.games, args.pool_slots) if args.pool_slots else args.games,
+                              compile=args.compile)
     print(json.dumps(dict(parameters=sum(p.numel() for p in model.parameters()),
-                          replay_bytes=replay.nbytes, device=str(device))), flush=True)
+                          replay_bytes=replay.nbytes, device=str(device),
+                          arch_version=config.arch_version, pool_slots=args.pool_slots, compile=args.compile)), flush=True)
     for iteration in range(first_iteration + 1, first_iteration + args.iterations + 1):
         start = perf_counter()
         stats = selfplay(model, replay, rng, device, games=args.games, players=args.players,
                          fast=args.fast, full=args.full, full_prob=args.full_prob,
                          mode=args.search_mode, limit=args.limit, bf16=args.bf16, config=search_config,
-                         double_buffer=args.double_buffer)
+                         double_buffer=args.double_buffer, pool_slots=args.pool_slots, evaluator=evaluator)
         elapsed = perf_counter() - start
         fresh_ce = fresh_value_ce(model, replay, stats["samples"],
                                   np.random.default_rng([args.seed, iteration]), device, args.bf16)
@@ -181,10 +193,13 @@ def main():
                               updates=updates, sample_reads=reads,
                               reads_per_new_sample=reads / stats["samples"] if stats["samples"] else None,
                               losses=mean, fresh_value_ce=fresh_ce, lr=optimizer.param_groups[0]["lr"],
-                              selfplay_seconds=elapsed, optimizer_seconds=optimizer_seconds,
+                              selfplay_seconds=elapsed, games_per_minute=60 * stats["completed"] / elapsed,
+                              optimizer_seconds=optimizer_seconds,
                               arena_seconds=arena_seconds)), flush=True)
         if args.smoke:
             assert stats["completed"] > 0 and stats["full_samples"] > 0
+            assert stats["started"] == stats["completed"] + stats["truncated"] == args.games
+            assert stats["eval_rows"] > 0 and stats["mean_leaf_batch"] > 0
             assert np.isfinite(fresh_ce)
             assert all(np.isfinite(v) for m in metrics for v in m.values())
             if iteration == first_iteration + 1:
