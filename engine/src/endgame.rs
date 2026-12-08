@@ -153,7 +153,7 @@ mod tests {
         o.nobles = [EMPTY; 5];
         o.bank = [0; 6];
         o.players = vec![
-            player(vec![73, 77, 70, 40], [0, 0, 0, 0, 4, 3]), // 14 points
+            player(vec![73, 77, 70, 40, 32, 33], [0, 0, 0, 0, 2, 3]), // 14 points
             player(vec![81, 85, 86], [0, 0, 0, 0, 0, 0]),     // 13 points
         ];
         o
@@ -246,8 +246,8 @@ mod tests {
             )],
         );
         // Opponent has 14 points and can purchase a 5-point refill.
-        o.players[1].bought = vec![81, 85, 75];
-        o.players[1].gems = [0, 0, 4, 4, 0, 2];
+        o.players[1].bought = vec![81, 85, 86, 41];
+        o.players[1].gems = [0, 0, 0, 4, 2, 2];
         o.deck_counts[2] = 2;
         assert_eq!(proven_win(&o), None);
         let worlds = [vec![74, 89], vec![89, 74]]
@@ -273,5 +273,33 @@ mod tests {
             next.apply_legal(8);
             !all_responses_win(&next, 0)
         }));
+    }
+
+    #[test]
+    fn fifteen_is_not_necessarily_a_win_and_discard_is_certified() {
+        let mut o = fixture(0);
+        o.board[0] = 7;
+        o.players[0].gems = [0, 0, 4, 0, 0, 0];
+        o.players[1].bought = vec![81, 85, 86, 41];
+        o.players[1].gems = [0, 0, 0, 0, 4, 3];
+        assert_eq!(own_rank(&o, 0).0, 15);
+        assert_eq!(proven_win(&o), None);
+        let mut w = WorldState::tiny_world(&o, [vec![], vec![], vec![]], [EMPTY; 3]);
+        w.apply_legal(0);
+        assert!(!all_responses_win(&w, 0));
+
+        let mut o = fixture(1);
+        o.phase = Phase::Discard;
+        o.players[1].bought = vec![81, 85, 86, 75];
+        o.players[1].gems = [2, 2, 2, 2, 2, 1];
+        assert!(proven_win(&o).is_some());
+        verify(
+            &o,
+            &[WorldState::tiny_world(
+                &o,
+                [vec![], vec![], vec![]],
+                [EMPTY; 3],
+            )],
+        );
     }
 }

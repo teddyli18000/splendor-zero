@@ -583,4 +583,28 @@ mod crn_tests {
             assert_eq!(a.root_stats().unwrap().iter().map(|e| e.1).sum::<u32>(), 17);
         }
     }
+
+    #[test]
+    fn first_visits_to_distinct_reserves_share_refill() {
+        let o = WorldState::new(2, 7).observation();
+        let cfg = Config {
+            max_considered: 2,
+            gumbel_scale: 0.0,
+            ..Config::default()
+        };
+        let mut search = Search::new(o.clone(), 2, Mode::Gumbel, 42, cfg).with_crn(true);
+        assert_eq!(search.request(), Some(o.clone()));
+        let mut logits = [-100.0; ACTION_COUNT];
+        logits[15] = 100.0;
+        logits[16] = 99.0;
+        search.accept(&logits, [0.5, 0.5, 0.0, 0.0]);
+        let a = search.request().unwrap();
+        search.accept(&logits, [0.5, 0.5, 0.0, 0.0]);
+        let b = search.request().unwrap();
+        assert_ne!(a.board[0], o.board[0]);
+        assert_ne!(b.board[1], o.board[1]);
+        assert_eq!(a.board[0], b.board[1]);
+        search.accept(&logits, [0.5, 0.5, 0.0, 0.0]);
+        assert!(search.done());
+    }
 }
