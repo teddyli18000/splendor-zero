@@ -3,6 +3,7 @@ pub mod arena;
 pub mod batch_search;
 pub mod bots;
 pub mod catalog;
+pub mod deployment;
 pub mod game;
 pub mod mcts;
 pub mod pool;
@@ -149,6 +150,31 @@ impl GameBatch {
 }
 
 #[pyfunction]
+fn observation_search(
+    row: &[u8],
+    budgets: Vec<u32>,
+    seeds: Vec<u64>,
+) -> PyResult<batch_search::SearchBatch> {
+    let obs = deployment::decode(row).map_err(PyValueError::new_err)?;
+    let roots = vec![obs; seeds.len()];
+    batch_search::SearchBatch::new(roots, budgets, seeds, "puct", None)
+}
+
+#[pyfunction]
+fn observation_mask(row: &[u8]) -> PyResult<Vec<u8>> {
+    Ok(deployment::decode(row)
+        .map_err(PyValueError::new_err)?
+        .mask()
+        .to_vec())
+}
+
+#[pyfunction]
+fn observation_baseline(row: &[u8], seed: u64) -> PyResult<u8> {
+    let obs = deployment::decode(row).map_err(PyValueError::new_err)?;
+    Ok(bots::l1(&obs, &mut rng::Rng(seed)))
+}
+
+#[pyfunction]
 fn play_match(
     py: Python<'_>,
     seed: u64,
@@ -171,6 +197,9 @@ fn _engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cards, m)?)?;
     m.add_function(wrap_pyfunction!(nobles, m)?)?;
     m.add_function(wrap_pyfunction!(play_match, m)?)?;
+    m.add_function(wrap_pyfunction!(observation_search, m)?)?;
+    m.add_function(wrap_pyfunction!(observation_mask, m)?)?;
+    m.add_function(wrap_pyfunction!(observation_baseline, m)?)?;
     m.add_function(wrap_pyfunction!(solo_turns, m)?)?;
     m.add_class::<GameBatch>()?;
     m.add_class::<batch_search::SearchBatch>()?;
