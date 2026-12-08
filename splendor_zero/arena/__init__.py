@@ -49,6 +49,7 @@ def paired_arena(seeds, sims=64, limit=300, bootstrap=2000, rng_seed=0):
     result = summarize(pairs, bootstrap, rng_seed)
     # Report first-player win rates and L2's own seat-specific win rates.
     finished = [g for g in games if g["outcome"] is not None]
+    result["mean_player_turns"] = sum(g["turns"] for g in finished) / (2 * len(finished)) if finished else None
     result["first_player_win_rate"] = (
         sum(g["outcome"][0] == 1.0 for g in finished) / len(finished)
         if finished else None

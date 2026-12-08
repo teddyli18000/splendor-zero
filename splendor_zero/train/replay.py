@@ -16,6 +16,12 @@ SAMPLE_DTYPE = np.dtype([
 ])
 
 
+# Native pool transport uses float32 policy, then NumPy converts to replay fp16.
+POOL_DTYPE = np.dtype([(name, "<f4", (ACTION_COUNT,)) if name == "policy"
+                       else (name, SAMPLE_DTYPE.fields[name][0])
+                       for name in SAMPLE_DTYPE.names])
+
+
 class Replay:
     def __init__(self, capacity, path=None):
         if capacity <= 0:
@@ -35,6 +41,20 @@ class Replay:
                                   value, turns_remaining, score_diff, has_policy)
         self.cursor = (self.cursor + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
+
+    def append_packed(self, packed):
+        rows = np.frombuffer(packed, dtype=POOL_DTYPE)
+        count = len(rows)
+        # Preserve ring position even if a whole chunk exceeds capacity.
+        start = max(0, count - self.capacity)
+        pos = (self.cursor + start) % self.capacity
+        rows = rows[start:]
+        first = min(len(rows), self.capacity - pos)
+        self.data[pos:pos+first] = rows[:first]
+        self.data[:len(rows)-first] = rows[first:]
+        self.cursor = (self.cursor + count) % self.capacity
+        self.size = min(self.size + count, self.capacity)
+        return count
 
     def sample(self, count, rng):
         return self.data[rng.integers(self.size, size=count)]

@@ -6,7 +6,7 @@ use rayon::prelude::*;
 
 use crate::actions::ACTION_COUNT;
 use crate::game::{ActorObservation, OBS_SIZE};
-use crate::mcts::{Config, Mode, Search};
+use crate::mcts::{Config, Mode, Policy, Search, Values};
 
 pub type SearchOptions = (f32, f32, String, Vec<usize>, f32);
 
@@ -124,42 +124,16 @@ impl SearchBatch {
 
     fn accept(&mut self, py: Python<'_>, logits: &[u8], values: &[u8]) -> PyResult<()> {
         let n = self.pending.len();
-        if n == 0 || logits.len() != n * ACTION_COUNT * 4 || values.len() != n * 16 {
-            return Err(PyValueError::new_err("wrong evaluation buffer size"));
-        }
-        let read = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
-        let policies: Vec<_> = logits
-            .as_chunks::<{ ACTION_COUNT * 4 }>()
-            .0
-            .iter()
-            .map(|row| std::array::from_fn(|i| read(&row[i * 4..i * 4 + 4])))
-            .collect();
-        let outcomes: Vec<_> = values
-            .as_chunks::<16>()
-            .0
-            .iter()
-            .map(|row| std::array::from_fn(|i| read(&row[i * 4..i * 4 + 4])))
-            .collect();
-        if policies
-            .iter()
-            .any(|p: &[f32; ACTION_COUNT]| p.iter().any(|v| !v.is_finite()))
-            || outcomes.iter().any(|v: &[f32; 4]| {
-                v.iter().any(|x| !x.is_finite() || !(0.0..=1.0).contains(x))
-                    || (v.iter().sum::<f32>() - 1.0).abs() > 1e-3
-            })
-        {
-            return Err(PyValueError::new_err("nonfinite policy or invalid outcome"));
-        }
+        let decoded = decode_responses(n, logits, values)?;
         let mut responses = self
             .pending
             .drain(..)
-            .zip(policies)
-            .zip(outcomes)
+            .zip(decoded)
             .peekable();
         let mut aligned = Vec::with_capacity(self.searches.len());
         for i in 0..self.searches.len() {
-            if responses.peek().is_some_and(|((j, _), _)| *j == i) {
-                let ((_, p), v) = responses.next().unwrap();
+            if responses.peek().is_some_and(|(j, _)| *j == i) {
+                let (_, (p, v)) = responses.next().unwrap();
                 aligned.push(Some((p, v)));
             } else {
                 aligned.push(None);
@@ -200,4 +174,35 @@ impl SearchBatch {
         }
         Ok((actions, PyBytes::new(py, &policy).unbind()))
     }
+}
+
+
+pub(crate) fn decode_responses(n: usize, logits: &[u8], values: &[u8]) -> PyResult<Vec<(Policy, Values)>> {
+        if n == 0 || logits.len() != n * ACTION_COUNT * 4 || values.len() != n * 16 {
+            return Err(PyValueError::new_err("wrong evaluation buffer size"));
+        }
+        let read = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
+        let policies: Vec<_> = logits
+            .as_chunks::<{ ACTION_COUNT * 4 }>()
+            .0
+            .iter()
+            .map(|row| std::array::from_fn(|i| read(&row[i * 4..i * 4 + 4])))
+            .collect();
+        let outcomes: Vec<_> = values
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .map(|row| std::array::from_fn(|i| read(&row[i * 4..i * 4 + 4])))
+            .collect();
+        if policies
+            .iter()
+            .any(|p: &[f32; ACTION_COUNT]| p.iter().any(|v| !v.is_finite()))
+            || outcomes.iter().any(|v: &[f32; 4]| {
+                v.iter().any(|x| !x.is_finite() || !(0.0..=1.0).contains(x))
+                    || (v.iter().sum::<f32>() - 1.0).abs() > 1e-3
+            })
+        {
+            return Err(PyValueError::new_err("nonfinite policy or invalid outcome"));
+        }
+    Ok(policies.into_iter().zip(outcomes).collect())
 }

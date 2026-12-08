@@ -31,7 +31,7 @@ def fresh_value_ce(model, replay, new_samples, rng, device, bf16=False, count=25
 
 
 def train_step(model, optimizer, replay, rng, device, batch_size, bf16=False,
-               aux_weight=0.075, value_weight=0.25, value_smoothing=0.05):
+               aux_weight=0.075, value_weight=0.5, value_smoothing=0.02):
     model.train()
     rows = replay.sample(batch_size, rng)
 

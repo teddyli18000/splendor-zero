@@ -104,6 +104,7 @@ def paired_agents(a, b, seeds, limit=400, bootstrap=2000, rng_seed=0):
 def _report(pairs, games, bootstrap, rng_seed):
     report = summarize(pairs, bootstrap, rng_seed)
     finished = [g for g in games if g["outcome"] is not None]
+    report["mean_player_turns"] = sum(g["turns"] for g in finished) / (2 * len(finished)) if finished else None
     report["first_player_win_rate"] = (
         sum(g["outcome"][0] == 1.0 for g in finished) / len(finished) if finished else None
     )

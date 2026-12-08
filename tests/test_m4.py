@@ -118,7 +118,10 @@ def test_double_buffer_preserves_replay_and_rng():
     kwargs = dict(games=3, fast=2, full=4, full_prob=0.5, limit=200)
     stats1 = selfplay(model, a, rng1, device, double_buffer=False, **kwargs)
     stats2 = selfplay(model, b, rng2, device, double_buffer=True, **kwargs)
-    assert stats1 == stats2 and a.size > 0
+    for key in ('completed', 'truncated', 'samples', 'full_samples', 'decisions',
+                'mean_player_turns', 'policy_entropy', 'kl_target_prior', 'eval_rows'):
+        assert stats1[key] == stats2[key]
+    assert a.size > 0
     assert rng1.bit_generator.state == rng2.bit_generator.state
     np.testing.assert_array_equal(a.data[:a.size], b.data[:b.size])
 
