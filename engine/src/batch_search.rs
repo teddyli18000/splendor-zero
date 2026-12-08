@@ -3,6 +3,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
+use std::time::{Duration, Instant};
 
 use crate::actions::ACTION_COUNT;
 use crate::game::{ActorObservation, OBS_SIZE};
@@ -89,7 +90,13 @@ impl SearchBatch {
 
 #[pymethods]
 impl SearchBatch {
-    fn request(&mut self, py: Python<'_>) -> PyResult<Requests> {
+    #[pyo3(signature = (seconds=None))]
+    fn request(&mut self, py: Python<'_>, seconds: Option<f64>) -> PyResult<Requests> {
+        let deadline = match seconds {
+            Some(s) if s.is_finite() && (0.0..=3600.0).contains(&s) => Some(Instant::now() + Duration::from_secs_f64(s)),
+            Some(_) => return Err(PyValueError::new_err("invalid request deadline")),
+            None => None,
+        };
         if !self.pending.is_empty() {
             return Err(PyValueError::new_err(
                 "submit outstanding leaf evaluations first",
@@ -103,7 +110,7 @@ impl SearchBatch {
                     if search.done() {
                         None
                     } else {
-                        search.request().map(|o| (i, o))
+                        search.request_until(deadline).map(|o| (i, o))
                     }
                 })
                 .collect()
@@ -146,6 +153,32 @@ impl SearchBatch {
                 })
         });
         Ok(())
+    }
+
+    /// Aggregate completed root visits across independent PUCT trees.
+    /// Pending leaves are deliberately excluded; useful even before full budget.
+    fn partial_choice(&self) -> Option<(u8, u64)> {
+        let mut visits = [0u64; ACTION_COUNT];
+        let mut sums = [0.0f64; ACTION_COUNT];
+        let mut priors = [0.0f64; ACTION_COUNT];
+        let mut legal = [false; ACTION_COUNT];
+        for tree in &self.searches {
+            if let Some(stats) = tree.root_stats() {
+                for (a, n, q, p) in stats {
+                    let i = a as usize;
+                    legal[i] = true;
+                    visits[i] += u64::from(n);
+                    sums[i] += f64::from(q);
+                    priors[i] += f64::from(p);
+                }
+            }
+        }
+        let best = (0..ACTION_COUNT).filter(|&i| legal[i]).max_by(|&a, &b| {
+            visits[a].cmp(&visits[b])
+                .then_with(|| sums[a].total_cmp(&sums[b]))
+                .then_with(|| priors[a].total_cmp(&priors[b]))
+        })?;
+        Some((best as u8, visits.iter().sum()))
     }
 
     fn policy_metrics(&self) -> PyResult<Vec<(f32, f32)>> {
