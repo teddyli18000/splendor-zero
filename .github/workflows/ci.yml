@@ -47,3 +47,5 @@ jobs:
           OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 RAYON_NUM_THREADS=2 python -m pytest -q -s
           python scripts/arena.py --pairs 2 --sims 128
           RAYON_NUM_THREADS=2 python scripts/train.py --smoke --device cpu --output /tmp/splendor-smoke
+          OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 python scripts/export_onnx.py /tmp/splendor-smoke/best.pt /tmp/splendor-smoke/best.onnx
+          RAYON_NUM_THREADS=2 python scripts/bench_inference.py /tmp/splendor-smoke/best.onnx --onnx --seconds 0.2 --trees 2 --sims-per-tree 4 --summary-only

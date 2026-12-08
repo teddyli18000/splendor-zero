@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--sims-per-tree", type=int, default=2048)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, default=400)
+    parser.add_argument("--summary-only", action="store_true")
     args = parser.parse_args()
     options = dict(seconds=args.seconds, trees=args.trees, sims_per_tree=args.sims_per_tree)
     agent = (SplendorAgent.from_onnx(args.model, provider=args.provider, **options) if args.onnx
@@ -57,7 +58,10 @@ def main():
                           mean_seconds=float(np.mean(latencies)) if latencies else None,
                           p95_seconds=float(np.percentile(latencies, 95)) if latencies else None,
                           max_seconds=max(latencies, default=None),
-                          overruns=sum(x > args.seconds for x in latencies), records=records)))
+                          overruns=sum(x > args.seconds for x in latencies),
+                          simulations=sum(r["simulations"] for r in records),
+                          microsteps=sum(len(r["microsteps"]) for r in records),
+                          records=None if args.summary_only else records)))
 
 
 if __name__ == "__main__":

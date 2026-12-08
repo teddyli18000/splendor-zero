@@ -40,7 +40,9 @@ python scripts/bench_inference.py runs/m5a-v2/best.pt --device cuda --bf16 --sec
 Plays a complete native game against L1, measures wall time across
 all microsteps and environment steps for model turns, reports p95/max,
 overruns and actual simulations. CPU tests verify mechanics, not 5060
-latency or strength.
+latency or strength. CI also exports the actual tiny smoke checkpoint and
+runs a complete CPU ONNX vs L1 match with a 0.2-second budget, 2 trees
+and 4 simulations/tree; it is an integration check, not a hardware benchmark.
 
 ## ONNX
 
