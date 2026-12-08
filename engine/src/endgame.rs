@@ -154,7 +154,7 @@ mod tests {
         o.bank = [0; 6];
         o.players = vec![
             player(vec![73, 77, 70, 40, 32, 33], [0, 0, 0, 0, 2, 3]), // 14 points
-            player(vec![81, 85, 86], [0, 0, 0, 0, 0, 0]),     // 13 points
+            player(vec![81, 85, 86], [0, 0, 0, 0, 0, 0]),             // 13 points
         ];
         o
     }
