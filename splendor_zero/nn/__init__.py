@@ -69,9 +69,9 @@ def deck_features(obs, blocks, live, visible_ids, groups):
     ids = torch.cat((obs[:, 22:34].long(), visible_ids.reshape(b, 12).long()), -1)
     # 255 is a sentinel; use slot 90 for missing/unknown cards.
     indices = ids.clamp_max(90)
-    seen = torch.zeros(b, 91, device=obs.device, dtype=torch.bool)
-    seen.scatter_(1, indices, True)
-    unknown = ~(known | seen[:, :90])
+    seen = torch.zeros(b, 91, device=obs.device, dtype=torch.long)
+    seen = seen.scatter(1, indices, torch.ones_like(indices))
+    unknown = ~(known | (seen[:, :90] != 0))
     counts = (unknown.float() @ groups).reshape(b, 3, 7)
     # Each tier has five colors, high-points, and total count.
     proportions = counts[..., :6] / counts[..., 6:7].clamp_min(1)

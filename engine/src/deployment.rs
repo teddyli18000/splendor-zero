@@ -46,7 +46,9 @@ pub fn decode(row: &[u8]) -> Result<ActorObservation, &'static str> {
     };
     let nobles: [u8; 5] = row[17..22].try_into().unwrap();
     for &id in &nobles {
-        if id != EMPTY { mark_noble(id)?; }
+        if id != EMPTY {
+            mark_noble(id)?;
+        }
     }
     let bank: [u8; 6] = row[8..14].try_into().unwrap();
     let mut gems = bank.map(u16::from);
@@ -56,13 +58,18 @@ pub fn decode(row: &[u8]) -> Result<ActorObservation, &'static str> {
         let held: [u8; 6] = p[..6].try_into().unwrap();
         let total: u16 = held.iter().map(|&v| u16::from(v)).sum();
         if (seat == actor && phase == Phase::Discard && !(11..=13).contains(&total))
-            || ((seat != actor || phase != Phase::Discard) && total > 10) {
+            || ((seat != actor || phase != Phase::Discard) && total > 10)
+        {
             return Err("invalid gem count for phase");
         }
-        for (x, &v) in gems.iter_mut().zip(&held) { *x += u16::from(v); }
+        for (x, &v) in gems.iter_mut().zip(&held) {
+            *x += u16::from(v);
+        }
         let mut bought = Vec::new();
         for (i, &v) in p[13..103].iter().enumerate() {
-            if v > 1 { return Err("invalid purchased membership"); }
+            if v > 1 {
+                return Err("invalid purchased membership");
+            }
             if v == 1 {
                 mark_card(i as u8, None)?;
                 bought.push(i as u8);
@@ -72,23 +79,35 @@ pub fn decode(row: &[u8]) -> Result<ActorObservation, &'static str> {
         for (i, slot) in reserved.iter_mut().enumerate() {
             let r = &p[103 + i * 3..106 + i * 3];
             if r[1] == 0 {
-                if r != [EMPTY, 0, 0] { return Err("invalid empty reserve"); }
+                if r != [EMPTY, 0, 0] {
+                    return Err("invalid empty reserve");
+                }
                 continue;
             }
-            if !(1..=3).contains(&r[1]) || r[2] > 1 { return Err("invalid reserve"); }
+            if !(1..=3).contains(&r[1]) || r[2] > 1 {
+                return Err("invalid reserve");
+            }
             let blind = r[2] == 1;
             let id = if blind && seat != actor {
-                if r[0] != EMPTY { return Err("opponent hidden identity supplied"); }
+                if r[0] != EMPTY {
+                    return Err("opponent hidden identity supplied");
+                }
                 hidden[r[1] as usize - 1] += 1;
                 None
             } else {
                 mark_card(r[0], Some(r[1] as usize))?;
                 Some(r[0])
             };
-            *slot = Some(ReserveView { id, tier: r[1], hidden: blind });
+            *slot = Some(ReserveView {
+                id,
+                tier: r[1],
+                hidden: blind,
+            });
         }
         let bits = u16::from_le_bytes(p[112..114].try_into().unwrap());
-        if bits >> 10 != 0 { return Err("invalid noble membership"); }
+        if bits >> 10 != 0 {
+            return Err("invalid noble membership");
+        }
         let mut claimed = Vec::new();
         for i in 0..10 {
             if bits & (1 << i) != 0 {
@@ -96,25 +115,51 @@ pub fn decode(row: &[u8]) -> Result<ActorObservation, &'static str> {
                 claimed.push(i);
             }
         }
-        let player = PlayerView { gems: held, bought, nobles: claimed, reserved };
-        if player.bonuses() != p[6..11] || player.score() != p[11] || player.bought.len() != p[12] as usize {
+        let player = PlayerView {
+            gems: held,
+            bought,
+            nobles: claimed,
+            reserved,
+        };
+        if player.bonuses() != p[6..11]
+            || player.score() != p[11]
+            || player.bought.len() != p[12] as usize
+        {
             return Err("inconsistent player totals");
         }
         players.push(player);
     }
-    let mut initial = [match n { 2 => 4, 3 => 5, _ => 7 }; 6];
+    let mut initial = [match n {
+        2 => 4,
+        3 => 5,
+        _ => 7,
+    }; 6];
     initial[5] = 5;
     if gems != initial || seen_nobles.iter().filter(|&&v| v).count() != n + 1 {
         return Err("inconsistent gem or noble inventory");
     }
     let deck_counts: [u8; 3] = row[14..17].try_into().unwrap();
     for (tier, &count) in deck_counts.iter().enumerate() {
-        let unknown = CARDS.iter().enumerate().filter(|(i, c)| !known[*i] && c.tier as usize == tier + 1).count();
+        let unknown = CARDS
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| !known[*i] && c.tier as usize == tier + 1)
+            .count();
         if unknown != count as usize + hidden[tier] {
             return Err("inconsistent deck inventory");
         }
     }
-    let obs = ActorObservation { actor, phase, turns, final_round: row[3] == 1, bank, board, deck_counts, nobles, players };
+    let obs = ActorObservation {
+        actor,
+        phase,
+        turns,
+        final_round: row[3] == 1,
+        bank,
+        board,
+        deck_counts,
+        nobles,
+        players,
+    };
     if obs.encode() != row || obs.legal_actions().is_empty() {
         return Err("noncanonical observation or no legal action");
     }
@@ -131,7 +176,9 @@ mod tests {
         for n in 2..=4 {
             let mut world = WorldState::new(n, 42);
             for _ in 0..150 {
-                if world.done() { break; }
+                if world.done() {
+                    break;
+                }
                 let obs = world.observation();
                 let decoded = decode(&obs.encode()).unwrap();
                 assert_eq!(decoded.encode(), obs.encode());

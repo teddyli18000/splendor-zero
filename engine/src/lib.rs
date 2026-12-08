@@ -150,7 +150,11 @@ impl GameBatch {
 }
 
 #[pyfunction]
-fn observation_search(row: &[u8], budgets: Vec<u32>, seeds: Vec<u64>) -> PyResult<batch_search::SearchBatch> {
+fn observation_search(
+    row: &[u8],
+    budgets: Vec<u32>,
+    seeds: Vec<u64>,
+) -> PyResult<batch_search::SearchBatch> {
     let obs = deployment::decode(row).map_err(PyValueError::new_err)?;
     let roots = vec![obs; seeds.len()];
     batch_search::SearchBatch::new(roots, budgets, seeds, "puct", None)
@@ -158,7 +162,10 @@ fn observation_search(row: &[u8], budgets: Vec<u32>, seeds: Vec<u64>) -> PyResul
 
 #[pyfunction]
 fn observation_mask(row: &[u8]) -> PyResult<Vec<u8>> {
-    Ok(deployment::decode(row).map_err(PyValueError::new_err)?.mask().to_vec())
+    Ok(deployment::decode(row)
+        .map_err(PyValueError::new_err)?
+        .mask()
+        .to_vec())
 }
 
 #[pyfunction]

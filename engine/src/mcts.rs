@@ -272,13 +272,17 @@ impl Search {
 
     pub(crate) fn request_until(&mut self, deadline: Option<Instant>) -> Option<ActorObservation> {
         assert!(self.pending.is_none());
-        if deadline.is_some_and(|d| Instant::now() >= d) { return None; }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return None;
+        }
         if self.nodes.is_empty() {
             self.pending = Some(self.root.clone());
             return self.pending.clone();
         }
         while !self.done() {
-            if deadline.is_some_and(|d| Instant::now() >= d) { return None; }
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                return None;
+            }
             let mut world = WorldState::determinize(&self.root, &mut self.rng);
             loop {
                 if let Some(outcome) = world.outcome() {
@@ -338,8 +342,12 @@ impl Search {
     }
 
     pub(crate) fn root_stats(&self) -> Option<Vec<(u8, u32, f32, f32)>> {
-        self.nodes.get(&self.root).map(|node| node.edges.iter()
-            .map(|e| (e.action, e.visits, e.sum, e.prior)).collect())
+        self.nodes.get(&self.root).map(|node| {
+            node.edges
+                .iter()
+                .map(|e| (e.action, e.visits, e.sum, e.prior))
+                .collect()
+        })
     }
 
     /// Entropy and KL(target || root network prior), before replay quantization.

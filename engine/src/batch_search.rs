@@ -93,7 +93,9 @@ impl SearchBatch {
     #[pyo3(signature = (seconds=None))]
     fn request(&mut self, py: Python<'_>, seconds: Option<f64>) -> PyResult<Requests> {
         let deadline = match seconds {
-            Some(s) if s.is_finite() && (0.0..=3600.0).contains(&s) => Some(Instant::now() + Duration::from_secs_f64(s)),
+            Some(s) if s.is_finite() && (0.0..=3600.0).contains(&s) => {
+                Some(Instant::now() + Duration::from_secs_f64(s))
+            }
             Some(_) => return Err(PyValueError::new_err("invalid request deadline")),
             None => None,
         };
@@ -174,7 +176,8 @@ impl SearchBatch {
             }
         }
         let best = (0..ACTION_COUNT).filter(|&i| legal[i]).max_by(|&a, &b| {
-            visits[a].cmp(&visits[b])
+            visits[a]
+                .cmp(&visits[b])
                 .then_with(|| sums[a].total_cmp(&sums[b]))
                 .then_with(|| priors[a].total_cmp(&priors[b]))
         })?;
