@@ -255,3 +255,62 @@ pub(crate) fn decode_responses(
     }
     Ok(policies.into_iter().zip(outcomes).collect())
 }
+
+#[pyclass]
+pub struct WaveBatch {
+    search: crate::mcts::WaveSearch,
+}
+
+impl WaveBatch {
+    pub fn new(root: ActorObservation, budget: u32, seed: u64, crn: bool,
+               options: Option<SearchOptions>, width: usize) -> PyResult<Self> {
+        if width == 0 {
+            return Err(PyValueError::new_err("wave batch size must be positive"));
+        }
+        let mut batch = SearchBatch::new(vec![root], vec![budget], vec![seed], "gumbel", options, crn)?;
+        Ok(Self { search: crate::mcts::WaveSearch::new(batch.searches.pop().unwrap(), width) })
+    }
+}
+
+#[pymethods]
+impl WaveBatch {
+    #[pyo3(signature = (seconds=None))]
+    fn request(&mut self, py: Python<'_>, seconds: Option<f64>) -> PyResult<Requests> {
+        let deadline = match seconds {
+            Some(s) if s.is_finite() && (0.0..=3600.0).contains(&s) => Some(Instant::now() + Duration::from_secs_f64(s)),
+            Some(_) => return Err(PyValueError::new_err("invalid request deadline")),
+            None => None,
+        };
+        if self.search.pending_len() != 0 {
+            return Err(PyValueError::new_err("submit outstanding leaf evaluations first"));
+        }
+        let leaves = py.allow_threads(|| self.search.request(deadline));
+        let mut rows = Vec::with_capacity(leaves.len() * OBS_SIZE);
+        let mut masks = Vec::with_capacity(leaves.len() * ACTION_COUNT);
+        for o in &leaves {
+            rows.extend(o.encode());
+            masks.extend(o.mask());
+        }
+        Ok(((0..leaves.len()).collect(), PyBytes::new(py, &rows).unbind(), PyBytes::new(py, &masks).unbind()))
+    }
+
+    fn accept(&mut self, py: Python<'_>, logits: &[u8], values: &[u8]) -> PyResult<()> {
+        let decoded = decode_responses(self.search.pending_len(), logits, values)?;
+        py.allow_threads(|| self.search.accept(decoded));
+        Ok(())
+    }
+
+    #[pyo3(signature = (locked_only=false))]
+    fn partial_choice(&self, locked_only: bool) -> Option<(u8, u64)> {
+        self.search.partial_choice(locked_only)
+    }
+
+    fn results(&self, py: Python<'_>) -> PyResult<(Vec<u8>, Py<PyBytes>)> {
+        if !self.search.inner.done() || self.search.pending_len() != 0 {
+            return Err(PyValueError::new_err("search not finished"));
+        }
+        let (action, policy) = self.search.inner.result();
+        let bytes: Vec<_> = policy.iter().flat_map(|x| x.to_le_bytes()).collect();
+        Ok((vec![action], PyBytes::new(py, &bytes).unbind()))
+    }
+}

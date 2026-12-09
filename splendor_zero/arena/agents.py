@@ -8,7 +8,9 @@ import torch
 
 from splendor_zero import _engine
 from splendor_zero.engine import GameBatch
-from splendor_zero.search import SearchConfig, evaluate_search
+from splendor_zero.search import SearchConfig, evaluate_search, LeafEvaluator
+from splendor_zero.cache import ObservationCache
+from splendor_zero.engine import OBS_SIZE, ACTION_COUNT
 from splendor_zero.train.selfplay import turn_number
 from splendor_zero.arena import summarize
 
@@ -30,15 +32,44 @@ class Neural:
     bf16: bool = False
     config: SearchConfig = field(default_factory=lambda: SearchConfig(gumbel_scale=0.0))
     endgame: bool = False
+    wave_batch_size: int = 16
+    cache_size: int = 16384
+
+    def __post_init__(self):
+        if self.wave_batch_size < 1:
+            raise ValueError("wave batch size must be positive")
+        self._evaluator = None
+        self._cache = ObservationCache(self._evaluate_arrays, self.cache_size)
+
+    def start_game(self, seed=None):
+        self._cache.clear_cache()
+
+    def _evaluate_arrays(self, obs, mask):
+        if self._evaluator is None:
+            self._evaluator = LeafEvaluator(self.model, self.device, self.bf16, self.wave_batch_size)
+        p, v = self._evaluator((range(len(obs)), obs.tobytes(), mask.tobytes()))
+        return np.frombuffer(p, dtype="<f4").reshape(-1, ACTION_COUNT), np.frombuffer(v, dtype="<f4").reshape(-1, 4)
+
+    def _evaluate_request(self, request):
+        _, rows, masks = request
+        obs = np.frombuffer(rows, dtype=np.uint8).reshape(-1, OBS_SIZE)
+        mask = np.frombuffer(masks, dtype=np.uint8).reshape(-1, ACTION_COUNT)
+        p, v = self._cache.evaluate_cached(obs, mask)
+        return p.astype("<f4", copy=False).tobytes(), v.astype("<f4", copy=False).tobytes()
 
     def choose(self, decision, rng):
         if self.endgame:
             proven = _engine.observation_endgame(decision.obs.tobytes())
             if proven is not None:
                 return proven
-        search = decision.search(self.sims, int(rng.integers(0, 2**64, dtype=np.uint64)), self.mode,
-                                 self.config.native([self.config.max_considered_full]), self.config.crn)
-        actions, _ = evaluate_search(search, self.model, self.device, self.bf16)
+        seed = int(rng.integers(0, 2**64, dtype=np.uint64))
+        options = self.config.native([self.config.max_considered_full])
+        if self.mode == "gumbel":
+            search = _engine.observation_wave_search(decision.obs.tobytes(), self.sims, seed,
+                                                    self.config.crn, options, self.wave_batch_size)
+        else:
+            search = decision.search(self.sims, seed, self.mode, options, self.config.crn)
+        actions, _ = evaluate_search(search, self.model, self.device, self.bf16, evaluator=self._evaluate_request)
         return int(actions[0])
 
 

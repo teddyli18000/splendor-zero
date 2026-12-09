@@ -23,12 +23,15 @@ def main():
     parser.add_argument("--limit", type=int, default=400)
     parser.add_argument("--summary-only", action="store_true")
     parser.add_argument("--crn", action="store_true")
+    parser.add_argument("--search", choices=("puct", "gumbel"), default="puct")
+    parser.add_argument("--wave-batch-size", type=int, default=16)
     parser.add_argument("--endgame", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--early-stop", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--cache-size", type=int, default=16384)
     args = parser.parse_args()
     options = dict(seconds=args.seconds, trees=args.trees, sims_per_tree=args.sims_per_tree,
-                   crn=args.crn, endgame=args.endgame, early_stop=args.early_stop, cache_size=args.cache_size)
+                   crn=args.crn, endgame=args.endgame, early_stop=args.early_stop, cache_size=args.cache_size,
+                   search=args.search, wave_batch_size=args.wave_batch_size)
     agent = (SplendorAgent.from_onnx(args.model, provider=args.provider, **options) if args.onnx
              else SplendorAgent.from_checkpoint(args.model, device=args.device, bf16=args.bf16, **options))
     game = GameBatch(2, [args.seed])
@@ -59,7 +62,7 @@ def main():
                                 simulations=sum(s["simulations"] for s in steps), microsteps=steps))
     latencies = [r["seconds"] for r in records]
     print(json.dumps(dict(outcome=game.outcomes()[0], warmup_seconds=warm_seconds,
-                          budget=args.seconds, turns=len(records),
+                          budget=args.seconds, search=args.search, wave_batch_size=args.wave_batch_size, turns=len(records),
                           mean_seconds=float(np.mean(latencies)) if latencies else None,
                           p95_seconds=float(np.percentile(latencies, 95)) if latencies else None,
                           max_seconds=max(latencies, default=None),

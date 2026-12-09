@@ -1,14 +1,14 @@
 """Observation-only, soft-deadline root-parallel PUCT deployment agent."""
-from collections import OrderedDict
 from time import perf_counter
 
 import numpy as np
 
 from splendor_zero import _engine
+from splendor_zero.cache import ObservationCache
 from splendor_zero.engine import OBS_SIZE, ACTION_COUNT
 
 
-class SplendorAgent:
+class SplendorAgent(ObservationCache):
     """One instance per game, call reset() at a new game.
 
     choose() accepts the current canonical 494-byte ActorObservation and
@@ -19,19 +19,24 @@ class SplendorAgent:
     """
     def __init__(self, evaluate, *, seconds=5.0, safety=0.05, trees=8,
                  sims_per_tree=2048, seed=42, clock=perf_counter, crn=False,
-                 endgame=True, cache_size=16384, early_stop=True, c_scale=0.5, q_norm='none'):
+                 endgame=True, cache_size=16384, early_stop=True, c_scale=0.5, q_norm='none',
+                 search='puct', wave_batch_size=16, gumbel_scale=0.0):
         if not 0 < seconds <= 3600 or not 0 <= safety < seconds or trees < 1 or sims_per_tree < 1 or cache_size < 0:
             raise ValueError("invalid inference budget")
-        self.evaluate = evaluate
+        super().__init__(evaluate, cache_size)
+        if search not in ('puct', 'gumbel') or wave_batch_size < 1 or not np.isfinite(gumbel_scale) or gumbel_scale < 0:
+            raise ValueError('invalid search mode or wave configuration')
+        self.search_mode, self.wave_batch_size = search, wave_batch_size
         self.seconds, self.safety = seconds, safety
         self.trees, self.sims_per_tree = trees, sims_per_tree
         self.rng = np.random.default_rng(seed)
         self.clock = clock
         self.crn, self.endgame, self.early_stop = crn, endgame, early_stop
         if not np.isfinite(c_scale) or c_scale < 0 or q_norm not in ('none', 'minmax'):
-            raise ValueError('invalid PUCT tuning')
-        self.search_options = (50.0, c_scale, q_norm, [16] * trees, 0.0)
-        self.cache_size = cache_size
+            raise ValueError('invalid search tuning')
+        self.search_options = (50.0, c_scale, q_norm, [16] * (trees if search == 'puct' else 1), gumbel_scale)
+        if search == 'gumbel' and trees * sims_per_tree > 2**32-1:
+            raise ValueError('Gumbel simulation cap exceeds u32')
         self.batch_seconds = 0.0
         self.reset()
 
@@ -65,45 +70,15 @@ class SplendorAgent:
         self.turn = None
         self.deadline = None
         self.last = None
-        self.cache = OrderedDict()
-        self.cache_hits = self.cache_misses = 0
-
-    def evaluate_cached(self, obs, mask):
-        if not self.cache_size:
-            self.cache_misses += len(obs)
-            return self.evaluate(obs, mask)
-        # Exact canonical observation bytes plus the corresponding legal mask.
-        # Coalesce duplicate misses within a batch before the forward pass.
-        keys = [(row.tobytes(), legal.tobytes()) for row, legal in zip(obs, mask)]
-        results = {}
-        missing = {}
-        for i, key in enumerate(keys):
-            if key in self.cache:
-                self.cache_hits += 1
-                self.cache.move_to_end(key)
-                results[key] = self.cache[key]
-            elif key in missing:
-                self.cache_hits += 1
-            else:
-                self.cache_misses += 1
-                missing[key] = i
-        if missing:
-            idx = list(missing.values())
-            logits, value = self.evaluate(obs[idx], mask[idx])
-            for key, p, v in zip(missing, logits, value):
-                results[key] = (np.array(p, dtype=np.float32, copy=True),
-                                np.array(v, dtype=np.float32, copy=True))
-                self.cache[key] = results[key]
-                if len(self.cache) > self.cache_size:
-                    self.cache.popitem(last=False)
-        return tuple(np.stack([results[key][i] for key in keys]) for i in (0, 1))
+        self.clear_cache()
 
     def warmup(self, obs, mask):
         """Run a real legal batch outside the serving deadline."""
         row = np.frombuffer(bytes(obs), dtype=np.uint8).reshape(1, OBS_SIZE)
         legal = np.frombuffer(bytes(mask), dtype=np.uint8).reshape(1, ACTION_COUNT)
         start = self.clock()
-        self.evaluate(np.repeat(row, self.trees, 0), np.repeat(legal, self.trees, 0))
+        width = self.trees if self.search_mode == 'puct' else min(self.wave_batch_size, 16)
+        self.evaluate(np.repeat(row, width, 0), np.repeat(legal, width, 0))
         self.batch_seconds = self.clock() - start
 
     def choose(self, obs, mask=None, *, deadline=None):
@@ -133,8 +108,12 @@ class SplendorAgent:
         if proven is not None:
             action, reason = proven, 'proven_win'
         elif len(legal) > 1 and self.clock() + self.batch_seconds < stop:
-            seeds = [int(x) for x in self.rng.integers(0, 2**64, self.trees, dtype=np.uint64)]
-            search = _engine.observation_search(row, [self.sims_per_tree] * self.trees, seeds, self.crn, self.search_options)
+            if self.search_mode == 'gumbel':
+                search = _engine.observation_wave_search(row, self.sims_per_tree * self.trees, seed,
+                                                        self.crn, self.search_options, self.wave_batch_size)
+            else:
+                seeds = [int(x) for x in self.rng.integers(0, 2**64, self.trees, dtype=np.uint64)]
+                search = _engine.observation_search(row, [self.sims_per_tree] * self.trees, seeds, self.crn, self.search_options)
             reason = 'search'
             while self.clock() + self.batch_seconds < stop:
                 tick = self.clock()
@@ -150,7 +129,7 @@ class SplendorAgent:
                               np.asarray(value, dtype="<f4").tobytes())
                 batches += 1
                 self.batch_seconds = max(self.batch_seconds * 0.95, self.clock() - tick)
-                if self.early_stop and search.partial_choice(True) is not None:
+                if self.search_mode == 'puct' and self.early_stop and search.partial_choice(True) is not None:
                     reason = 'locked_visits'
                     break
             partial = search.partial_choice()
