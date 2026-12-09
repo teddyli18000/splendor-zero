@@ -63,20 +63,35 @@ class Decision:
     search: object
 
 
-def play(a, b, seed, agent_seeds, limit=400):
+def play(a, b, seed, agent_seeds, limit=400, *, game_index=0, telemetry=False):
     batch = GameBatch(2, [seed])
     rngs = [np.random.default_rng(s) for s in agent_seeds]
     seconds = [0., 0.]
     turn_counts = [0, 0]
     agents = (a, b)
+    if telemetry:
+        from splendor_zero.arena.analytics import Trajectory
+        trace = Trajectory()
+    for seat, (agent, agent_seed) in enumerate(zip(agents, agent_seeds)):
+        if hasattr(agent, 'start_game'):
+            agent.start_game(agent_seed)
+        if hasattr(agent, 'game_start'):
+            # Board seed reconstructs the hidden deck. Only the policy seed is public.
+            agent.game_start(game_index, agent_seed, seat)
     while True:
         obs, masks = batch.observations()
         row, mask = obs[0], masks[0]
         turns = turn_number(row)
         outcome = batch.outcomes()[0]
         if outcome is not None or turns >= limit:
-            return dict(outcome=outcome, scores=list(batch._native.scores()[0]),
-                        turns=turns, seconds=seconds, turn_counts=turn_counts)
+            result = dict(outcome=outcome, scores=list(batch._native.scores()[0]),
+                          turns=turns, seconds=seconds, turn_counts=turn_counts)
+            if telemetry:
+                result.update(trace.finish(row))
+            for agent in agents:
+                if hasattr(agent, 'game_end'):
+                    agent.game_end(result)
+            return result
         seat = int(row[1])
         start = perf_counter()
         decision = Decision(row, mask,
@@ -86,24 +101,35 @@ def play(a, b, seed, agent_seeds, limit=400):
         if not 0 <= action < len(mask) or not mask[action]:
             raise ValueError(f"agent returned illegal action {action}")
         batch.step([action])
-        seconds[seat] += perf_counter() - start
+        elapsed = perf_counter() - start
+        seconds[seat] += elapsed
         after, _ = batch.observations()
         turn_counts[seat] += turn_number(after[0]) - turns
+        if telemetry:
+            trace.record(row, action, after[0], elapsed)
 
 
-def paired_agents(a, b, seeds, limit=400, bootstrap=2000, rng_seed=0):
+def paired_agents(a, b, seeds, limit=400, bootstrap=2000, rng_seed=0, on_pair=None, *, previous_games=(), telemetry=False, game_index_offset=0):
     """Agent A perspective, independently seeded agents, duplicate setups."""
     rng = np.random.default_rng(rng_seed)
-    pairs, games = [], []
+    games = list(previous_games)
+    pairs = [[None if g['outcome'] is None else g['outcome'][g['a_seat']]
+              for g in games[i:i+2]] for i in range(0, len(games), 2)]
+    for _ in games:
+        rng.integers(0, 2**64, size=2, dtype=np.uint64)
     for seed in seeds:
         pair = []
         for seat in (0, 1):
             agent_seeds = [int(x) for x in rng.integers(0, 2**64, size=2, dtype=np.uint64)]
-            result = play(a, b, seed, agent_seeds, limit) if seat == 0 else play(b, a, seed, agent_seeds, limit)
+            sides = (a,b) if seat == 0 else (b,a)
+            result = play(*sides, seed, agent_seeds, limit,
+                          game_index=game_index_offset+len(games), telemetry=telemetry)
             result.update(seed=seed, a_seat=seat, agent_seeds=agent_seeds)
             pair.append(None if result["outcome"] is None else result["outcome"][seat])
             games.append(result)
         pairs.append(pair)
+        if on_pair is not None:
+            on_pair(_report(pairs, games.copy(), bootstrap, rng_seed))
     return _report(pairs, games, bootstrap, rng_seed)
 
 
