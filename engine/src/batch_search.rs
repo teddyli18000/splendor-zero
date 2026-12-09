@@ -262,13 +262,22 @@ pub struct WaveBatch {
 }
 
 impl WaveBatch {
-    pub fn new(root: ActorObservation, budget: u32, seed: u64, crn: bool,
-               options: Option<SearchOptions>, width: usize) -> PyResult<Self> {
+    pub fn new(
+        root: ActorObservation,
+        budget: u32,
+        seed: u64,
+        crn: bool,
+        options: Option<SearchOptions>,
+        width: usize,
+    ) -> PyResult<Self> {
         if width == 0 {
             return Err(PyValueError::new_err("wave batch size must be positive"));
         }
-        let mut batch = SearchBatch::new(vec![root], vec![budget], vec![seed], "gumbel", options, crn)?;
-        Ok(Self { search: crate::mcts::WaveSearch::new(batch.searches.pop().unwrap(), width) })
+        let mut batch =
+            SearchBatch::new(vec![root], vec![budget], vec![seed], "gumbel", options, crn)?;
+        Ok(Self {
+            search: crate::mcts::WaveSearch::new(batch.searches.pop().unwrap(), width),
+        })
     }
 }
 
@@ -277,12 +286,16 @@ impl WaveBatch {
     #[pyo3(signature = (seconds=None))]
     fn request(&mut self, py: Python<'_>, seconds: Option<f64>) -> PyResult<Requests> {
         let deadline = match seconds {
-            Some(s) if s.is_finite() && (0.0..=3600.0).contains(&s) => Some(Instant::now() + Duration::from_secs_f64(s)),
+            Some(s) if s.is_finite() && (0.0..=3600.0).contains(&s) => {
+                Some(Instant::now() + Duration::from_secs_f64(s))
+            }
             Some(_) => return Err(PyValueError::new_err("invalid request deadline")),
             None => None,
         };
         if self.search.pending_len() != 0 {
-            return Err(PyValueError::new_err("submit outstanding leaf evaluations first"));
+            return Err(PyValueError::new_err(
+                "submit outstanding leaf evaluations first",
+            ));
         }
         let leaves = py.allow_threads(|| self.search.request(deadline));
         let mut rows = Vec::with_capacity(leaves.len() * OBS_SIZE);
@@ -291,7 +304,11 @@ impl WaveBatch {
             rows.extend(o.encode());
             masks.extend(o.mask());
         }
-        Ok(((0..leaves.len()).collect(), PyBytes::new(py, &rows).unbind(), PyBytes::new(py, &masks).unbind()))
+        Ok((
+            (0..leaves.len()).collect(),
+            PyBytes::new(py, &rows).unbind(),
+            PyBytes::new(py, &masks).unbind(),
+        ))
     }
 
     fn accept(&mut self, py: Python<'_>, logits: &[u8], values: &[u8]) -> PyResult<()> {

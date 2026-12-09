@@ -449,7 +449,6 @@ impl Search {
     }
 }
 
-
 type Path = Vec<(ActorObservation, usize)>;
 
 /// Exact-order Gumbel prefetch. Distinct root edges in one halving wave
@@ -465,7 +464,11 @@ pub(crate) struct WaveSearch {
 impl WaveSearch {
     pub(crate) fn new(inner: Search, width: usize) -> Self {
         assert!(inner.mode == Mode::Gumbel && width > 0);
-        Self { inner, pending: Vec::new(), width }
+        Self {
+            inner,
+            pending: Vec::new(),
+            width,
+        }
     }
 
     pub(crate) fn pending_len(&self) -> usize {
@@ -492,7 +495,7 @@ impl WaveSearch {
             let h = s.halving.as_mut().unwrap();
             // Never cross a wave boundary with outstanding backups.
             if !self.pending.is_empty()
-                && (h.cursor == h.queue.len() || h.cursor % h.candidates.len() == 0)
+                && (h.cursor == h.queue.len() || h.cursor.is_multiple_of(h.candidates.len()))
             {
                 break;
             }
@@ -510,7 +513,8 @@ impl WaveSearch {
             let mut collision = false;
             loop {
                 if let Some(outcome) = world.outcome() {
-                    let absolute = std::array::from_fn(|i| outcome.get(i).copied().unwrap_or(0.0) as f32);
+                    let absolute =
+                        std::array::from_fn(|i| outcome.get(i).copied().unwrap_or(0.0) as f32);
                     s.path = path;
                     s.backup(absolute);
                     break;
@@ -526,7 +530,11 @@ impl WaveSearch {
                     self.pending.push((o, path));
                     break;
                 };
-                let i = if path.is_empty() { root_index } else { node.select(s.mode, s.config) };
+                let i = if path.is_empty() {
+                    root_index
+                } else {
+                    node.select(s.mode, s.config)
+                };
                 world.apply_legal(node.edges[i].action);
                 path.push((o, i));
             }
@@ -739,10 +747,12 @@ mod wave_tests {
 
     fn evaluation(o: &ActorObservation) -> (Policy, Values) {
         let row = o.encode();
-        let h = row.iter().fold(17u32, |h, &v| h.wrapping_mul(31).wrapping_add(u32::from(v)));
+        let h = row
+            .iter()
+            .fold(17u32, |h, &v| h.wrapping_mul(31).wrapping_add(u32::from(v)));
         let p = std::array::from_fn(|i| ((h.wrapping_add(i as u32 * 19) % 97) as f32) / 32.0);
         let v = (h % 89) as f32 / 100.0;
-        (p, [v, 1.0-v, 0.0, 0.0])
+        (p, [v, 1.0 - v, 0.0, 0.0])
     }
 
     #[test]
@@ -759,15 +769,22 @@ mod wave_tests {
             for budget in [1, 3, 17, 128] {
                 for width in [1, 3, 16] {
                     let config = Config::default();
-                    let mut serial = Search::new(a.observation(), budget, Mode::Gumbel, 44, config).with_crn(crn);
-                    let mut wave = WaveSearch::new(Search::new(b.observation(), budget, Mode::Gumbel, 44, config).with_crn(crn), width);
+                    let mut serial = Search::new(a.observation(), budget, Mode::Gumbel, 44, config)
+                        .with_crn(crn);
+                    let mut wave = WaveSearch::new(
+                        Search::new(b.observation(), budget, Mode::Gumbel, 44, config)
+                            .with_crn(crn),
+                        width,
+                    );
                     while let Some(o) = serial.request() {
                         let (p, v) = evaluation(&o);
                         serial.accept(&p, v);
                     }
                     loop {
                         let leaves = wave.request(None);
-                        if leaves.is_empty() { break; }
+                        if leaves.is_empty() {
+                            break;
+                        }
                         batched |= leaves.len() > 1;
                         wave.accept(leaves.iter().map(evaluation).collect());
                     }

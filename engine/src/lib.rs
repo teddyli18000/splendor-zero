@@ -192,8 +192,14 @@ fn observation_search(
 
 #[pyfunction]
 #[pyo3(signature = (row, budget, seed, crn=false, options=None, wave_batch_size=16))]
-fn observation_wave_search(row: &[u8], budget: u32, seed: u64, crn: bool,
-    options: Option<batch_search::SearchOptions>, wave_batch_size: usize) -> PyResult<batch_search::WaveBatch> {
+fn observation_wave_search(
+    row: &[u8],
+    budget: u32,
+    seed: u64,
+    crn: bool,
+    options: Option<batch_search::SearchOptions>,
+    wave_batch_size: usize,
+) -> PyResult<batch_search::WaveBatch> {
     let obs = deployment::decode(row).map_err(PyValueError::new_err)?;
     batch_search::WaveBatch::new(obs, budget, seed, crn, options, wave_batch_size)
 }
