@@ -191,6 +191,20 @@ fn observation_search(
 }
 
 #[pyfunction]
+#[pyo3(signature = (row, budget, seed, crn=false, options=None, wave_batch_size=16))]
+fn observation_wave_search(
+    row: &[u8],
+    budget: u32,
+    seed: u64,
+    crn: bool,
+    options: Option<batch_search::SearchOptions>,
+    wave_batch_size: usize,
+) -> PyResult<batch_search::WaveBatch> {
+    let obs = deployment::decode(row).map_err(PyValueError::new_err)?;
+    batch_search::WaveBatch::new(obs, budget, seed, crn, options, wave_batch_size)
+}
+
+#[pyfunction]
 fn observation_endgame(row: &[u8]) -> PyResult<Option<u8>> {
     let obs = deployment::decode(row).map_err(PyValueError::new_err)?;
     Ok(endgame::proven_win(&obs))
@@ -236,12 +250,14 @@ fn _engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(nobles, m)?)?;
     m.add_function(wrap_pyfunction!(play_match, m)?)?;
     m.add_function(wrap_pyfunction!(observation_search, m)?)?;
+    m.add_function(wrap_pyfunction!(observation_wave_search, m)?)?;
     m.add_function(wrap_pyfunction!(observation_mask, m)?)?;
     m.add_function(wrap_pyfunction!(observation_endgame, m)?)?;
     m.add_function(wrap_pyfunction!(observation_baseline, m)?)?;
     m.add_function(wrap_pyfunction!(solo_turns, m)?)?;
     m.add_class::<GameBatch>()?;
     m.add_class::<batch_search::SearchBatch>()?;
+    m.add_class::<batch_search::WaveBatch>()?;
     m.add_class::<pool::SelfPlayPool>()?;
     m.add("OBS_SIZE", OBS_SIZE)?;
     m.add("ACTION_COUNT", ACTION_COUNT)?;

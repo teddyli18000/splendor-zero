@@ -65,6 +65,9 @@ def add_side(parser, side):
     add("c-scale", type=float, default=0.5)
     add("q-norm", choices=("none", "minmax"), default="none")
     add("gumbel-scale", type=float, default=0.)
+    add("search", choices=("puct", "gumbel"), help="default deploy=puct, neural=gumbel")
+    add("wave-batch-size", type=int, default=16)
+    add("cache-size", type=int, default=16384)
     add("endgame-cert", action=argparse.BooleanOptionalAction, default=None)
     group = parser.add_mutually_exclusive_group()
     group.add_argument(f"--plugin-cmd-{side}")
@@ -108,20 +111,25 @@ def build(args, side, stack):
         config.update(sims=sims, device=device, bf16=bf16, crn=val("crn"),
                       c_scale=c_scale, q_norm=val("q_norm"), endgame_cert=endgame,
                       checkpoint=str(checkpoint or onnx), checkpoint_sha256=digest(checkpoint or onnx))
+        mode = val("search") or ("gumbel" if kind == "neural" else "puct")
+        wave, cache = val("wave_batch_size"), val("cache_size")
+        if wave < 1 or cache < 0:
+            raise ValueError("invalid wave/cache size")
+        if mode == "puct" and gumbel != 0:
+            raise ValueError("gumbel-scale requires Gumbel search")
+        config.update(search=mode, wave_batch_size=wave, cache_size=cache, gumbel_scale=gumbel)
         if kind == "neural":
             agent = Neural(load_checkpoint(checkpoint, device), torch.device(device), sims,
-                           "gumbel", bf16, SearchConfig(c_scale=c_scale, q_norm=val("q_norm"),
-                           gumbel_scale=gumbel, crn=val("crn")), endgame)
-            config.update(gumbel_scale=gumbel, search="gumbel")
+                           mode, bf16, SearchConfig(c_scale=c_scale, q_norm=val("q_norm"),
+                           gumbel_scale=gumbel, crn=val("crn")), endgame, wave, cache)
         else:
             seconds, trees = val("seconds"), val("trees")
             if not math.isfinite(seconds) or seconds <= 0 or trees < 1:
                 raise ValueError("invalid deployment budget")
-            if gumbel != 0:
-                raise ValueError("deploy uses PUCT, not Gumbel")
             options = dict(seconds=seconds, safety=min(.05, seconds/10), trees=trees,
                            sims_per_tree=sims, crn=val("crn"), endgame=endgame,
-                           c_scale=c_scale, q_norm=val("q_norm"))
+                           c_scale=c_scale, q_norm=val("q_norm"), search=mode,
+                           wave_batch_size=wave, cache_size=cache, gumbel_scale=gumbel)
             if onnx:
                 provider = "CUDAExecutionProvider" if device == "cuda" else "CPUExecutionProvider"
                 agent = SplendorAgent.from_onnx(onnx, provider=provider, **options)
@@ -130,8 +138,8 @@ def build(args, side, stack):
                 agent = SplendorAgent.from_checkpoint(checkpoint, device=device, bf16=bf16, **options)
                 config.update(format="pytorch")
             agent = Deployment(agent)
-            config.update(seconds=seconds, trees=trees, search="puct",
-                          sims_kind="per-tree maximum")
+            config.update(seconds=seconds, trees=trees,
+                          sims_kind="per-tree maximum" if mode == "puct" else "single tree total cap = trees * sims")
     return agent, config
 
 

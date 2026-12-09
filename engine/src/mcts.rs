@@ -449,6 +449,127 @@ impl Search {
     }
 }
 
+type Path = Vec<(ActorObservation, usize)>;
+
+/// Exact-order Gumbel prefetch. Distinct root edges in one halving wave
+/// may run together only if their non-root node dependencies are disjoint.
+/// On collision, rewind the unscheduled simulation and flush the batch.
+/// The ordinary Search and training pool retain their original path.
+pub(crate) struct WaveSearch {
+    pub(crate) inner: Search,
+    pending: Vec<(ActorObservation, Path)>,
+    width: usize,
+}
+
+impl WaveSearch {
+    pub(crate) fn new(inner: Search, width: usize) -> Self {
+        assert!(inner.mode == Mode::Gumbel && width > 0);
+        Self {
+            inner,
+            pending: Vec::new(),
+            width,
+        }
+    }
+
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(crate) fn request(&mut self, deadline: Option<Instant>) -> Vec<ActorObservation> {
+        assert!(self.pending.is_empty());
+        let s = &mut self.inner;
+        if deadline.is_some_and(|d| Instant::now() >= d) || s.done() {
+            return Vec::new();
+        }
+        if s.nodes.is_empty() {
+            self.pending.push((s.root.clone(), Vec::new()));
+            return vec![s.root.clone()];
+        }
+        let mut occupied = std::collections::HashSet::new();
+        while self.pending.len() < self.width
+            && s.completed + (self.pending.len() as u32) < s.budget
+        {
+            if deadline.is_some_and(|d| Instant::now() >= d) {
+                break;
+            }
+            let h = s.halving.as_mut().unwrap();
+            // Never cross a wave boundary with outstanding backups.
+            if !self.pending.is_empty()
+                && (h.cursor == h.queue.len() || h.cursor.is_multiple_of(h.candidates.len()))
+            {
+                break;
+            }
+            let cursor = h.cursor;
+            let rng = s.rng.0;
+            let node = &s.nodes[&s.root];
+            let root_index = h.next(node, s.budget - s.completed);
+            let mut world = if let Some(base) = s.world_seed {
+                let mut chance = Rng(Search::paired_seed(base, node.edges[root_index].visits));
+                WorldState::determinize(&s.root, &mut chance)
+            } else {
+                WorldState::determinize(&s.root, &mut s.rng)
+            };
+            let mut path = Vec::new();
+            let mut collision = false;
+            loop {
+                if let Some(outcome) = world.outcome() {
+                    let absolute =
+                        std::array::from_fn(|i| outcome.get(i).copied().unwrap_or(0.0) as f32);
+                    s.path = path;
+                    s.backup(absolute);
+                    break;
+                }
+                let o = world.observation();
+                if !path.is_empty() && occupied.contains(&o) {
+                    collision = true;
+                    break;
+                }
+                let Some(node) = s.nodes.get(&o) else {
+                    occupied.insert(o.clone());
+                    occupied.extend(path.iter().skip(1).map(|(o, _)| o.clone()));
+                    self.pending.push((o, path));
+                    break;
+                };
+                let i = if path.is_empty() {
+                    root_index
+                } else {
+                    node.select(s.mode, s.config)
+                };
+                world.apply_legal(node.edges[i].action);
+                path.push((o, i));
+            }
+            if collision {
+                // No reduction can have occurred with pending leaves. Restore
+                // exactly the queue cursor and non-CRN random stream.
+                s.halving.as_mut().unwrap().cursor = cursor;
+                s.rng.0 = rng;
+                break;
+            }
+        }
+        self.pending.iter().map(|(o, _)| o.clone()).collect()
+    }
+
+    pub(crate) fn accept(&mut self, responses: Vec<(Policy, Values)>) {
+        assert_eq!(responses.len(), self.pending.len());
+        for ((o, path), (p, v)) in self.pending.drain(..).zip(responses) {
+            self.inner.pending = Some(o);
+            self.inner.path = path;
+            self.inner.accept(&p, v);
+        }
+    }
+
+    pub(crate) fn partial_choice(&self, locked_only: bool) -> Option<(u8, u64)> {
+        let s = &self.inner;
+        let node = s.nodes.get(&s.root)?;
+        if locked_only && !s.done() {
+            return None;
+        }
+        // Gumbel winner among surviving candidates, not aggregate PUCT visits.
+        let chosen = s.halving.as_ref()?.winner(node);
+        Some((node.edges[chosen].action, u64::from(s.completed)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,5 +738,63 @@ mod crn_tests {
         assert_eq!(a.board[0], b.board[1]);
         search.accept(&logits, [0.5, 0.5, 0.0, 0.0]);
         assert!(search.done());
+    }
+}
+
+#[cfg(test)]
+mod wave_tests {
+    use super::*;
+
+    fn evaluation(o: &ActorObservation) -> (Policy, Values) {
+        let row = o.encode();
+        let h = row
+            .iter()
+            .fold(17u32, |h, &v| h.wrapping_mul(31).wrapping_add(u32::from(v)));
+        let p = std::array::from_fn(|i| ((h.wrapping_add(i as u32 * 19) % 97) as f32) / 32.0);
+        let v = (h % 89) as f32 / 100.0;
+        (p, [v, 1.0 - v, 0.0, 0.0])
+    }
+
+    #[test]
+    fn wave_matches_serial_exactly_and_batches() {
+        let mut world = WorldState::new(2, 7);
+        world.apply_legal(27);
+        let obs = world.observation();
+        let a = WorldState::determinize(&obs, &mut Rng(8));
+        let b = WorldState::determinize(&obs, &mut Rng(9));
+        assert_ne!(a, b);
+        assert_eq!(a.observation(), b.observation());
+        let mut batched = false;
+        for crn in [false, true] {
+            for budget in [1, 3, 17, 128] {
+                for width in [1, 3, 16] {
+                    let config = Config::default();
+                    let mut serial = Search::new(a.observation(), budget, Mode::Gumbel, 44, config)
+                        .with_crn(crn);
+                    let mut wave = WaveSearch::new(
+                        Search::new(b.observation(), budget, Mode::Gumbel, 44, config)
+                            .with_crn(crn),
+                        width,
+                    );
+                    while let Some(o) = serial.request() {
+                        let (p, v) = evaluation(&o);
+                        serial.accept(&p, v);
+                    }
+                    loop {
+                        let leaves = wave.request(None);
+                        if leaves.is_empty() {
+                            break;
+                        }
+                        batched |= leaves.len() > 1;
+                        wave.accept(leaves.iter().map(evaluation).collect());
+                    }
+                    assert_eq!(wave.inner.root_stats(), serial.root_stats());
+                    assert_eq!(wave.inner.result(), serial.result());
+                    assert_eq!(wave.inner.completed, budget);
+                    assert!(obs.legal_actions().contains(&wave.inner.result().0));
+                }
+            }
+        }
+        assert!(batched);
     }
 }
