@@ -27,7 +27,8 @@ class Plugin:
         self.closed = False
         try:
             info = self._request(dict(op="init", protocol=1, obs_size=OBS_SIZE, action_count=ACTION_COUNT,
-                                      cards=_engine.cards(), nobles=_engine.nobles()))
+                                      cards=[(tier, bonus, points, list(cost)) for tier, bonus, points, cost in _engine.cards()],
+                                      nobles=[(points, list(req)) for points, req in _engine.nobles()]))
             if (info.get("ok") is not True or not isinstance(info.get("name"), str)
                     or not info["name"].strip() or not isinstance(info.get("config"), dict)):
                 raise PluginError(f"invalid plugin init response: {info!r}")
