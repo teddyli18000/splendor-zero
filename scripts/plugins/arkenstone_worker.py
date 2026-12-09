@@ -65,12 +65,20 @@ def initialize(args, message):
                "q_norm", "gumbel_scale", "progressive_widening", "endgame_solver")}
     config = SearchConfig(simulations=max(1, args.simulations), **tuning)
     agent = NeuralAgent.from_checkpoint(args.checkpoint, device=args.device, amp=args.amp)
+    if args.simulations and args.endgame_solver:
+        from agents.hybrid import HybridAgent
+        hybrid = HybridAgent(agent, mode='always', endgame=True, search=config)
+    else:
+        hybrid = None
 
     def policy(obs, mask, rng):
         if mask.bits.bit_count() == 1:
             return next(mask.actions())
         if args.simulations == 0:
             return agent.select_action(obs, mask)
+        if hybrid is not None:
+            hybrid.rng = rng
+            return hybrid.select_action(obs, mask)
         root = agent.decide(obs, mask)
         return gumbel_search(obs, mask, root, agent, rng, config).action
 
@@ -88,6 +96,10 @@ def initialize(args, message):
         cards=str(args.cards) if args.cards else None, nobles=str(args.nobles) if args.nobles else None,
         **tuning))
 
+    def start_game():
+        if hybrid is not None:
+            hybrid.telemetry.clear()
+
     def act(message):
         obs = base64.b64decode(message["obs_b64"], validate=True)
         mask = base64.b64decode(message["mask_b64"], validate=True)
@@ -99,7 +111,7 @@ def initialize(args, message):
             raise ValueError("translated action is illegal")
         return dict(action=action)
 
-    return info, act
+    return info, act, start_game
 
 
 def main():
@@ -111,14 +123,15 @@ def main():
 
     try:
         with contextlib.redirect_stdout(sys.stderr):
-            info, act = initialize(args, json.loads(sys.stdin.readline()))
+            info, act, start_game = initialize(args, json.loads(sys.stdin.readline()))
         send(info)
         for line in sys.stdin:
             message = json.loads(line)
             if message["op"] == "close":
                 return
             if message["op"] in ("game_start", "game_end"):
-                # Upstream adapter constructs a fresh search per decision.
+                if message["op"] == "game_start":
+                    start_game()
                 send(dict(ok=True))
                 continue
             if message["op"] != "act":
