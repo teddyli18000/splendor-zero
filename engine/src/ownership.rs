@@ -26,14 +26,26 @@ fn auto_claim(row: &[u8; OBS_SIZE], action: u8) -> Option<u8> {
                     discount[CARDS[id as usize].bonus as usize] += 1;
                 }
                 15..=29 if held + u16::from(row[13] > 0) > 10 => return None,
-                30..=59 if held + gems_taken(action).iter().map(|&x| u16::from(x)).sum::<u16>() > 10 => return None,
+                30..=59
+                    if held
+                        + gems_taken(action)
+                            .iter()
+                            .map(|&x| u16::from(x))
+                            .sum::<u16>()
+                        > 10 =>
+                {
+                    return None
+                }
                 _ => (),
             }
         }
         1 => (), // A legal discard finishes the overflow phase.
         _ => return None,
     }
-    let mut ids = row[17..22].iter().copied().filter(|&id| eligible(id, &discount));
+    let mut ids = row[17..22]
+        .iter()
+        .copied()
+        .filter(|&id| eligible(id, &discount));
     let first = ids.next()?;
     ids.next().is_none().then_some(first)
 }
@@ -152,7 +164,10 @@ mod tests {
             let mut previous = before;
             previous[1] = 0;
             previous[4..8].copy_from_slice(&4u32.to_le_bytes());
-            assert_eq!(labels([(previous, 60), (before, action)].into_iter())[0][12], 1);
+            assert_eq!(
+                labels([(previous, 60), (before, action)].into_iter())[0][12],
+                1
+            );
         }
 
         // An already-qualified actor overflows on a take; the noble is
