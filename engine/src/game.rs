@@ -220,7 +220,7 @@ impl ActorObservation {
     }
 }
 
-fn eligible(id: u8, discount: &[u8; 5]) -> bool {
+pub(crate) fn eligible(id: u8, discount: &[u8; 5]) -> bool {
     id != EMPTY && (0..5).all(|c| discount[c] >= NOBLES[id as usize].requirements[c])
 }
 
