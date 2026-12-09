@@ -10,7 +10,7 @@ from splendor_zero.train import train_step
 
 
 @pytest.mark.parametrize("players", [2, 3, 4])
-@pytest.mark.parametrize("arch", [1, 2])
+@pytest.mark.parametrize("arch", [1, 2, 3])
 def test_network_shapes_masks_and_relative_seats(players, arch):
     batch = GameBatch(players, [12, 14])
     obs, mask = batch.observations()
@@ -40,7 +40,7 @@ def test_network_shapes_masks_and_relative_seats(players, arch):
         torch.testing.assert_close(model(swapped, swapped_mask)[0], expected, atol=2e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("arch", [1, 2])
+@pytest.mark.parametrize("arch", [1, 2, 3])
 def test_hidden_reserve_is_not_an_input(arch):
     game = GameBatch(2, [7])
     game.step([27])
@@ -48,7 +48,7 @@ def test_hidden_reserve_is_not_an_input(arch):
     obs, mask = torch.tensor(obs), torch.tensor(mask)
     altered = obs.clone()
     altered[:, 34+103] = 10
-    model = SetAttention(ModelConfig(32, 1, 4)).eval()
+    model = SetAttention(ModelConfig(32, 1, 4, arch)).eval()
     with torch.no_grad():
         for expected, actual in zip(model(obs, mask), model(altered, mask)):
             torch.testing.assert_close(actual, expected)
