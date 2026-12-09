@@ -7,6 +7,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from splendor_zero.data import CARDS, NOBLES
+from splendor_zero.nn.relations import RelationLayer, Relations, GemPolicy, color_features
 
 
 @dataclass(frozen=True)
@@ -86,8 +87,9 @@ class SetAttention(nn.Module):
         self.register_buffer("cards", card_table(), persistent=False)
         self.register_buffer("nobles", noble_table(), persistent=False)
         self.register_buffer("seat_eye", torch.eye(4), persistent=False)
-        v2 = config.arch_version == 2
-        if config.arch_version not in (1, 2):
+        v2 = config.arch_version >= 2
+        v3 = config.arch_version == 3
+        if config.arch_version not in (1, 2, 3):
             raise ValueError("unknown architecture version")
         if v2:
             costs = torch.zeros(256, 5, dtype=torch.long)
@@ -115,20 +117,30 @@ class SetAttention(nn.Module):
         self.encoder = nn.TransformerEncoder(
             layer, config.layers, norm=nn.LayerNorm(d), enable_nested_tensor=False,
         )
+        if v3:
+            self.encoder = nn.ModuleList(RelationLayer(d, config.heads) for _ in range(config.layers))
+            self.final_norm = nn.LayerNorm(d)
+            self.relations = Relations(config.heads)
+            self.color_encoder = nn.Sequential(nn.Linear(12, d), nn.GELU(), nn.Linear(d, d))
+            self.gem_policy = GemPolicy(d)
+            self.card_ownership = nn.Linear(d, 9)
+            self.noble_ownership = nn.Linear(d, 5)
         self.buy = nn.Linear(d, 1)
         self.reserve = nn.Linear(d, 1)
         self.claim = nn.Linear(d, 1)
-        self.global_policy = nn.Linear(d, 117)
+        if not v3:
+            self.global_policy = nn.Linear(d, 117)
         self.value = nn.Linear(2*d, 1)
         self.aux = nn.Linear(d, 2)
         # Mild learnable initial preference for productive purchases/takes.
         # No heuristic override of search or targets.
         nn.init.constant_(self.buy.bias, 1.5)
-        nn.init.zeros_(self.global_policy.bias)
-        with torch.no_grad():
-            self.global_policy.bias[3:33] = 0.5
+        if not v3:
+            nn.init.zeros_(self.global_policy.bias)
+            with torch.no_grad():
+                self.global_policy.bias[3:33] = 0.5
 
-    def forward(self, obs, mask):
+    def forward(self, obs, mask, ownership=False):
         b = obs.shape[0]
         blocks, live = relative_players(obs)
         board_ids = obs[:, 22:34].long()
@@ -136,7 +148,7 @@ class SetAttention(nn.Module):
         board_owner = board.new_zeros((b, 12, 6))
         board_owner[:, :, 0] = 1  # public board, not a seat
         board_feats = torch.cat((board, board_owner), dim=-1)
-        if self.config.arch_version == 2:
+        if self.config.arch_version >= 2:
             tactical, total = card_shortfalls(self.costs[board_ids][:, :, None, :], blocks[:, None, :, :])
             opponent = opponent_features(total[..., 1:], live[:, None, 1:])
             extra = torch.cat((tactical[:, :, 0], opponent), -1)
@@ -155,7 +167,7 @@ class SetAttention(nn.Module):
         owners[..., 1:5] = self.seat_eye[None, :, None, :]
         owners[..., 5] = hidden.float()
         reserve_feats = torch.cat((feats, owners), -1)
-        if self.config.arch_version == 2:
+        if self.config.arch_version >= 2:
             visible = visible & live[:, :, None] & (tier != 0)
             visible_ids = torch.where(visible, ids, 255).long()
             tactical, _ = card_shortfalls(self.costs[visible_ids], blocks[:, :, None, :])
@@ -165,7 +177,7 @@ class SetAttention(nn.Module):
 
         noble_ids = obs[:, 17:22].long()
         noble_feats = self.nobles[noble_ids]
-        if self.config.arch_version == 2:
+        if self.config.arch_version >= 2:
             missing = (self.requirements[noble_ids][:, :, None, :] -
                        blocks[:, None, :, 6:11].long()).clamp_min(0).sum(-1)
             own = missing[..., 0]
@@ -189,7 +201,7 @@ class SetAttention(nn.Module):
             obs[:, 3:4].float(), turn[:, None].float() / 100,
             obs[:, 0:1].float() / 4,
         ), -1)
-        if self.config.arch_version == 2:
+        if self.config.arch_version >= 2:
             glob = torch.cat((glob, deck_features(obs, blocks, live, visible_ids, self.deck_groups)), -1)
         global_token = self.global_encoder(glob).unsqueeze(1)
         tokens = torch.cat((global_token, board, reserve_tokens, noble, players), 1)
@@ -199,11 +211,34 @@ class SetAttention(nn.Module):
             ((tier == 0) | ~live[:, :, None]).reshape(b, 12),
             noble_ids == 255, ~live,
         ), 1)
-        out = self.encoder(tokens, src_key_padding_mask=padding)
+        if self.config.arch_version == 3:
+            colors = self.color_encoder(color_features(obs, blocks, live, self.cards[board_ids]))
+            tokens = torch.cat((tokens, colors), 1)
+            padding = F.pad(padding, (0, 5), value=False)
+            ids_all = torch.cat((board_ids, visible_ids.reshape(b, 12)), 1)
+            present = ids_all != 255
+            card_data = self.cards[ids_all]
+            cost = card_data[..., :5]
+            bonus = card_data[..., 5:10]
+            short = (self.costs[ids_all] - blocks[:, :1, 6:11].long() -
+                     blocks[:, :1, :5].long()).clamp_min(0).float() / 7
+            noble_def = (self.requirements[noble_ids][:, :, None, :] -
+                         blocks[:, None, :, 6:11].long()).clamp_min(0)
+            own_need = (noble_def[:, :, 0] > 0).float() * (noble_ids != 255)[..., None]
+            other_need = ((noble_def[:, :, 1:] > 0) & live[:, None, 1:, None]).any(2).float()
+            other_need = other_need * (noble_ids != 255)[..., None]
+            bias = self.relations(cost, bonus, short, own_need, other_need, present, noble_ids != 255)
+            out = tokens
+            for layer in self.encoder:
+                out = layer(out, bias, padding)
+            out = self.final_norm(out)
+        else:
+            out = self.encoder(tokens, src_key_padding_mask=padding)
         g, board, own, noble, players = out[:, 0], out[:, 1:13], out[:, 13:16], out[:, 25:30], out[:, 30:34]
+        global_policy = self.gem_policy(out[:, 34:39], g) if self.config.arch_version == 3 else self.global_policy(g)
         logits = torch.cat((
             self.buy(board).squeeze(-1), self.buy(own).squeeze(-1),
-            self.reserve(board).squeeze(-1), self.global_policy(g),
+            self.reserve(board).squeeze(-1), global_policy,
             self.claim(noble).squeeze(-1),
         ), -1).float()
         logits = logits.masked_fill(~mask.bool(), -1e9)
@@ -211,4 +246,10 @@ class SetAttention(nn.Module):
         value_logits = value_logits.masked_fill(~live, -1e9)
         value = value_logits.softmax(-1)
         aux = self.aux(g).float()
-        return logits, value, F.softplus(aux[:, 0]) * 100, aux[:, 1] * 15
+        result = logits, value, F.softplus(aux[:, 0]) * 100, aux[:, 1] * 15
+        if ownership and self.config.arch_version == 3:
+            valid = F.pad(live, (0, 1), value=True)
+            card_valid = torch.cat((live, live, valid[:, 4:]), -1)
+            return (*result, self.card_ownership(board).float().masked_fill(~card_valid[:, None], -1e9),
+                    self.noble_ownership(noble).float().masked_fill(~valid[:, None], -1e9))
+        return result

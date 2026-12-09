@@ -26,12 +26,14 @@ struct Settings {
     fast_m: usize,
     full_m: usize,
     crn: bool,
+    ownership: bool,
 }
 
 struct Move {
     obs: [u8; OBS_SIZE],
     mask: [u8; ACTION_COUNT],
     policy: Option<Box<Policy>>,
+    action: u8,
 }
 
 struct Game {
@@ -99,8 +101,19 @@ impl Game {
         let decisions = self.trajectory.len();
         let records = outcome.map(|outcome| {
             let scores = self.world.scores();
-            let mut bytes = Vec::with_capacity(decisions * ROW_SIZE);
-            for step in self.trajectory.drain(..) {
+            let ownership = cfg.ownership.then(|| {
+                crate::ownership::labels(self.trajectory.iter().map(|step| (step.obs, step.action)))
+            });
+            let mut bytes = Vec::with_capacity(
+                decisions
+                    * (ROW_SIZE
+                        + if cfg.ownership {
+                            crate::ownership::LABELS
+                        } else {
+                            0
+                        }),
+            );
+            for (index, step) in self.trajectory.drain(..).enumerate() {
                 let actor = step.obs[1] as usize;
                 let before = u32::from_le_bytes(step.obs[4..8].try_into().unwrap());
                 let other = scores
@@ -128,6 +141,9 @@ impl Game {
                 bytes.extend(((turns - before) as f32).to_le_bytes());
                 bytes.extend((scores[actor] as f32 - other as f32).to_le_bytes());
                 bytes.push(u8::from(full));
+                if let Some(labels) = &ownership {
+                    bytes.extend(labels[index]);
+                }
             }
             bytes
         });
@@ -166,6 +182,7 @@ impl Game {
                 obs: self.root.encode(),
                 mask: self.root.mask(),
                 policy,
+                action,
             });
             self.world.apply_legal(action);
             let outcome = self.world.outcome();
@@ -264,7 +281,7 @@ impl SelfPlayPool {
 impl SelfPlayPool {
     #[new]
     #[allow(clippy::too_many_arguments)] // Preserve the Python constructor's existing arguments.
-    #[pyo3(signature = (players, seeds, slots, budgets, limit, mode, options, crn=false))]
+    #[pyo3(signature = (players, seeds, slots, budgets, limit, mode, options, crn=false, ownership=false))]
     fn new(
         players: usize,
         seeds: Vec<u64>,
@@ -274,6 +291,7 @@ impl SelfPlayPool {
         mode: &str,
         options: (f32, f32, String, usize, usize, f32),
         crn: bool,
+        ownership: bool,
     ) -> PyResult<Self> {
         let (fast, full, full_prob) = budgets;
         let (c_visit, c_scale, q_norm, fast_m, full_m, gumbel_scale) = options;
@@ -308,6 +326,7 @@ impl SelfPlayPool {
             fast_m,
             full_m,
             crn,
+            ownership,
             config: Config {
                 c_visit,
                 c_scale,
@@ -379,6 +398,7 @@ mod tests {
             fast_m: 2,
             full_m: 4,
             crn: true,
+            ownership: true,
         };
         let mut pool = SelfPlayPool::build(cfg, vec![42, 43, 44, 45, 46], slots);
         let mut finished = Vec::new();
@@ -403,7 +423,10 @@ mod tests {
         assert_eq!(finished.len(), 5);
         for game in &finished {
             if let Some(rows) = &game.records {
-                assert_eq!(rows.len(), ROW_SIZE * game.decisions);
+                assert_eq!(
+                    rows.len(),
+                    (ROW_SIZE + crate::ownership::LABELS) * game.decisions
+                );
             }
         }
         finished

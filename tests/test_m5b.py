@@ -12,7 +12,7 @@ from splendor_zero.nn import ModelConfig, SetAttention
 from splendor_zero.nn.onnx_runtime import export_onnx, OnnxRuntime, check_parity, parity_positions
 
 
-@pytest.mark.parametrize("arch", [1, 2])
+@pytest.mark.parametrize("arch", [1, 2, 3])
 def test_onnx_dynamic_batch_parity(tmp_path, arch):
     torch.manual_seed(17)
     model = SetAttention(ModelConfig(32, 1, 4, arch)).eval()

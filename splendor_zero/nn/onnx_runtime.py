@@ -12,7 +12,7 @@ def load_checkpoint(path, device="cpu"):
 
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
     model = SetAttention(ModelConfig.from_checkpoint(checkpoint["config"]))
-    model.load_state_dict(checkpoint["model"], strict=True)
+    model.load_state_dict(checkpoint.get("ema_model") or checkpoint["model"], strict=True)
     return model.to(device).eval()
 
 

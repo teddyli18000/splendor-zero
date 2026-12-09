@@ -22,13 +22,19 @@ POOL_DTYPE = np.dtype([(name, "<f4", (ACTION_COUNT,)) if name == "policy"
                        for name in SAMPLE_DTYPE.names])
 
 
+OWNERSHIP_DTYPE = np.dtype(SAMPLE_DTYPE.descr + [("ownership", "u1", (17,))])
+OWNERSHIP_POOL_DTYPE = np.dtype(POOL_DTYPE.descr + [("ownership", "u1", (17,))])
+
+
 class Replay:
-    def __init__(self, capacity, path=None):
+    def __init__(self, capacity, path=None, ownership=False):
         if capacity <= 0:
             raise ValueError("positive replay capacity required")
         self.capacity = capacity
-        self.data = (np.empty(capacity, dtype=SAMPLE_DTYPE) if path is None else
-                     np.memmap(path, mode="w+", dtype=SAMPLE_DTYPE, shape=(capacity,)))
+        self.ownership = ownership
+        self.dtype = OWNERSHIP_DTYPE if ownership else SAMPLE_DTYPE
+        self.data = (np.empty(capacity, dtype=self.dtype) if path is None else
+                     np.memmap(path, mode="w+", dtype=self.dtype, shape=(capacity,)))
         self.size = 0
         self.cursor = 0
 
@@ -36,14 +42,16 @@ class Replay:
     def nbytes(self):
         return self.data.nbytes
 
-    def append(self, obs, mask, policy, value, turns_remaining, score_diff, has_policy):
-        self.data[self.cursor] = (obs, mask, policy if has_policy else 0,
-                                  value, turns_remaining, score_diff, has_policy)
+    def append(self, obs, mask, policy, value, turns_remaining, score_diff, has_policy, ownership=None):
+        row = (obs, mask, policy if has_policy else 0, value, turns_remaining, score_diff, has_policy)
+        if self.ownership:
+            row += (ownership if ownership is not None else np.full(17, 255, dtype=np.uint8),)
+        self.data[self.cursor] = row
         self.cursor = (self.cursor + 1) % self.capacity
         self.size = min(self.size + 1, self.capacity)
 
     def append_packed(self, packed):
-        rows = np.frombuffer(packed, dtype=POOL_DTYPE)
+        rows = np.frombuffer(packed, dtype=OWNERSHIP_POOL_DTYPE if self.ownership else POOL_DTYPE)
         count = len(rows)
         # Preserve ring position even if a whole chunk exceeds capacity.
         start = max(0, count - self.capacity)

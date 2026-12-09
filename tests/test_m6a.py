@@ -113,6 +113,8 @@ def test_same_command_pause_resume(tmp_path):
     for key in ("scheduler","rng","replay_budget","replay_size","replay_cursor","total_updates","best_arena"):
         assert a[key] == b[key], key
     torch.testing.assert_close(a["model"],b["model"],rtol=0,atol=0)
+    torch.testing.assert_close(a["ema_model"],b["ema_model"],rtol=0,atol=0)
+    assert a["replay_schema"] == "m6b-replay-983-v2"
     torch.testing.assert_close(a["optimizer"],b["optimizer"],rtol=0,atol=0)
     torch.testing.assert_close(a["torch_rng"],b["torch_rng"],rtol=0,atol=0)
     assert (interrupted/a["replay_file"]).read_bytes() == (reference/b["replay_file"]).read_bytes()

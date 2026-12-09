@@ -44,7 +44,7 @@ def _pool(model, replay, rng, games, players, fast, full, full_prob,
     pool = _engine.SelfPlayPool(players, seeds(rng, games), slots, (fast, full, full_prob),
                                limit, mode, (config.c_visit, config.c_scale, config.q_norm,
                                              config.max_considered_fast, config.max_considered_full,
-                                             config.gumbel_scale), config.crn)
+                                             config.gumbel_scale), config.crn, replay.ownership)
     completed = truncated = samples = full_samples = decisions = turns = 0
     entropy_sum = kl_sum = 0.0
     while True:
@@ -111,7 +111,7 @@ def _selfplay(model, replay, rng, device, games, players, fast, full,
         for j, i in enumerate(active):
             trajectories[i].append((obs[i].copy(), mask[i].copy(),
                                     targets[j].astype(np.float16) if flags[j] else None,
-                                    bool(flags[j]), metrics[j] if flags[j] else None))
+                                    bool(flags[j]), metrics[j] if flags[j] else None, int(actions[j])))
             all_actions[i] = int(actions[j])
             decisions += 1
         batch.step(all_actions)
@@ -129,14 +129,19 @@ def _selfplay(model, replay, rng, device, games, players, fast, full,
                 completed += 1
                 final_turn = turn_number(after[i])
                 completed_turns += final_turn
-                for row, legal, target, has_policy, metric in trajectories[i]:
+                trajectory = trajectories[i]
+                labels = (np.frombuffer(_engine.ownership_labels(
+                    b"".join(step[0].tobytes() for step in trajectory),
+                    bytes(step[-1] for step in trajectory)), np.uint8).reshape(-1,17)
+                    if replay.ownership else [None] * len(trajectory))
+                for (row, legal, target, has_policy, metric, _), ownership in zip(trajectory, labels):
                     actor = int(row[1])
                     order = [(actor + j) % players for j in range(players)]
                     value = np.zeros(4, dtype=np.float32)
                     value[:players] = [outcomes[i][j] for j in order]
                     margin = scores[i][actor] - max(scores[i][j] for j in order[1:])
                     replay.append(row, legal, target, value,
-                                  final_turn - turn_number(row), margin, has_policy)
+                                  final_turn - turn_number(row), margin, has_policy, ownership)
                     samples += 1
                     full_samples += int(has_policy)
                     if has_policy:

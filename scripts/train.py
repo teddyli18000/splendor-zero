@@ -14,6 +14,8 @@ from splendor_zero.arena.agents import Baseline, Neural, paired_agents_batched
 from splendor_zero.nn import ModelConfig, SetAttention
 from splendor_zero.search import SearchConfig, LeafEvaluator
 from splendor_zero.train import fresh_value_ce, train_step
+from splendor_zero.train.ema import EMA
+from splendor_zero.nn.onnx_runtime import load_checkpoint
 from splendor_zero.train.checkpoints import Checkpoints
 from splendor_zero.train.schedule import ReplayBudget, lr_scheduler, restore_scheduler
 from splendor_zero.train.replay import Replay
@@ -33,7 +35,16 @@ def main():
     parser.add_argument("--arena-endgame", action="store_true")
     parser.add_argument("--games", type=int, default=1024)
     parser.add_argument("--pool-slots", type=int, default=256, help="0 selects the synchronous reference path")
-    parser.add_argument("--arch-version", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--arch-version", type=int, choices=(1, 2, 3), default=3)
+    parser.add_argument("--d-model", type=int, default=192)
+    parser.add_argument("--layers", type=int, default=4)
+    parser.add_argument("--heads", type=int, default=6)
+    parser.add_argument("--ownership-weight", type=float, default=0.075)
+    parser.add_argument("--ema-decay", type=float, help="default .999 for v3, zero for legacy")
+    parser.add_argument("--teacher-checkpoint", type=Path)
+    parser.add_argument("--teacher-games", type=int, default=1024)
+    parser.add_argument("--teacher-fast", type=int, default=32)
+    parser.add_argument("--teacher-full", type=int, default=256)
     parser.add_argument("--compile", action="store_true", help="compile fixed-size self-play inference")
     parser.add_argument("--players", type=int, choices=(2, 3, 4), default=2)
     parser.add_argument("--fast", type=int, default=16)
@@ -69,12 +80,15 @@ def main():
     parser.add_argument("--arena-seed", type=int, default=900_000_000)
     parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--output", type=Path, default=Path("runs/m5a"))
+    parser.add_argument("--output", type=Path, default=Path("runs/m6b"))
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--replay-path", type=Path)
     args = parser.parse_args()
     if args.smoke:
         args.iterations, args.games, args.fast, args.full = 2, 4, 2, 4
+        args.d_model, args.layers, args.heads = 32, 1, 4
+        if args.teacher_checkpoint:
+            args.teacher_games, args.teacher_fast, args.teacher_full = 4, 2, 4
         args.capacity, args.batch_size, args.warmup_games = 4096, 128, 8
         args.lr_warmup_steps, args.lr_cosine_steps = 2, 10
         args.full_prob, args.limit = 0.5, 200
@@ -123,16 +137,25 @@ def main():
             args.target_iterations = args.iterations
     if args.eval_only and not args.resume:
         parser.error("--eval-only requires --resume checkpoint")
+    if min(args.d_model, args.layers, args.heads) <= 0 or args.d_model % args.heads:
+        parser.error("positive model dimensions and d-model divisible by heads required")
+    if not np.isfinite(args.ownership_weight) or args.ownership_weight < 0:
+        parser.error("invalid ownership weight")
+    if args.ema_decay is not None and not 0 <= args.ema_decay < 1:
+        parser.error("ema-decay must be in [0,1)")
+    if args.teacher_checkpoint and min(args.teacher_games, args.teacher_fast, args.teacher_full) <= 0:
+        parser.error("positive teacher games and budgets required")
     device = torch.device(args.device)
     if args.bf16 and device.type != "cuda":
         parser.error("--bf16 requires CUDA")
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    config = ModelConfig(32, 1, 4, args.arch_version) if args.smoke else ModelConfig(arch_version=args.arch_version)
+    config = ModelConfig(args.d_model, args.layers, args.heads, args.arch_version)
     checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
     if checkpoint:
         config = ModelConfig.from_checkpoint(checkpoint["config"])
     model = SetAttention(config).to(device)
+    ema = None
     search_config = SearchConfig(args.c_visit, args.c_scale, args.q_norm,
                                  args.max_considered_fast, args.max_considered_full,
                                  args.gumbel_scale, args.crn)
@@ -140,13 +163,13 @@ def main():
 
     def evaluate():
         return paired_agents_batched(
-            Neural(model, device, args.arena_sims, args.search_mode, args.bf16, arena_config, args.arena_endgame),
+            Neural(ema.model if ema is not None else model, device, args.arena_sims, args.search_mode, args.bf16, arena_config, args.arena_endgame),
             Baseline(args.arena_sims if args.arena_opponent == "l2" else 0),
             range(args.arena_seed, args.arena_seed + args.arena_pairs),
             limit=args.arena_limit, bootstrap=200 if args.smoke else 2000)
 
     if args.eval_only:
-        model.load_state_dict(checkpoint["model"])
+        model.load_state_dict(checkpoint.get("ema_model") or checkpoint["model"])
         print(json.dumps(dict(arena=evaluate(), search_config=asdict(arena_config),
                               opponent=args.arena_opponent, sims=args.arena_sims)), flush=True)
         return
@@ -176,12 +199,32 @@ def main():
         if device.type == "cuda" and checkpoint.get("cuda_rng") is not None:
             torch.cuda.set_rng_state(checkpoint["cuda_rng"], device)
         first_iteration = checkpoint["iteration"]
+    decay = args.ema_decay if args.ema_decay is not None else (0.999 if config.arch_version == 3 else 0.)
+    if checkpoint and "ema_decay" in checkpoint and args.ema_decay is None:
+        decay = checkpoint["ema_decay"]
+    if decay:
+        ema = EMA(model, decay, checkpoint.get("ema_model") if checkpoint else None)
+    teacher_done = checkpoint.get("teacher_done", 0) if checkpoint else 0
+    teacher_spec = checkpoint.get("teacher_spec") if checkpoint else None
+    if args.teacher_checkpoint and not checkpoint:
+        if config.arch_version != 3:
+            parser.error("teacher warm start is only for new v3 training")
+        teacher_spec = dict(path=str(args.teacher_checkpoint.resolve()), games=args.teacher_games,
+                            fast=args.teacher_fast, full=args.teacher_full)
+    if checkpoint and args.teacher_checkpoint and not teacher_spec:
+        parser.error("cannot introduce teacher warm start into an existing run")
+    if teacher_spec and teacher_done < teacher_spec["games"]:
+        teacher = load_checkpoint(teacher_spec["path"], device)
+        if teacher.config.arch_version not in (1, 2, 3):
+            parser.error("unsupported teacher architecture")
+    else:
+        teacher = None
     args.output.mkdir(parents=True, exist_ok=True)
     checkpoints = Checkpoints(args.output, args.keep_last)
     if auto_latest:
         checkpoints.reconcile_latest(checkpoint)
-    replay = (PersistentReplay(args.capacity, args.output, checkpoint if auto_latest else None)
-              if args.auto_resume else Replay(args.capacity, args.replay_path))
+    replay = (PersistentReplay(args.capacity, args.output, checkpoint if auto_latest else None, ownership=config.arch_version == 3)
+              if args.auto_resume else Replay(args.capacity, args.replay_path, ownership=config.arch_version == 3))
     restored = args.auto_resume and replay.restored
     budget = ReplayBudget(args.replay_ratio, args.warmup_games)
     if restored:
@@ -216,10 +259,19 @@ def main():
         if stop_requested:
             break
         start = perf_counter()
-        stats = selfplay(model, replay, rng, device, games=args.games, players=args.players,
-                         fast=args.fast, full=args.full, full_prob=args.full_prob,
-                         mode=args.search_mode, limit=args.limit, bf16=args.bf16, config=search_config,
-                         double_buffer=args.double_buffer, pool_slots=args.pool_slots, evaluator=evaluator)
+        teaching = teacher is not None
+        wave_games = min(args.games, teacher_spec["games"]-teacher_done) if teaching else args.games
+        stats = selfplay(teacher if teaching else model, replay, rng, device, games=wave_games, players=args.players,
+                         fast=teacher_spec["fast"] if teaching else args.fast,
+                         full=teacher_spec["full"] if teaching else args.full, full_prob=args.full_prob,
+                         mode=args.search_mode, limit=args.limit, bf16=args.bf16,
+                         config=replace(search_config, crn=True) if teaching else search_config,
+                         double_buffer=args.double_buffer, pool_slots=args.pool_slots,
+                         evaluator=None if teaching else evaluator)
+        if teaching:
+            teacher_done += wave_games
+            if teacher_done >= teacher_spec["games"]:
+                teacher = None
         elapsed = perf_counter() - start
         fresh_ce = fresh_value_ce(model, replay, stats["samples"],
                                   np.random.default_rng([args.seed, iteration]), device, args.bf16)
@@ -229,7 +281,9 @@ def main():
         for _ in range(updates):
             metrics.append(train_step(model, optimizer, replay, rng, device,
                                       args.batch_size, args.bf16, value_weight=args.value_weight,
-                                      value_smoothing=args.value_smoothing))
+                                      value_smoothing=args.value_smoothing, ownership_weight=args.ownership_weight))
+            if ema is not None:
+                ema.update()
             scheduler.step()
         optimizer_seconds = perf_counter() - update_start
         total_updates += updates
@@ -251,10 +305,11 @@ def main():
                               losses=mean, fresh_value_ce=fresh_ce, lr=optimizer.param_groups[0]["lr"],
                               selfplay_seconds=elapsed, games_per_minute=60 * stats["completed"] / elapsed,
                               optimizer_seconds=optimizer_seconds,
-                              arena_seconds=arena_seconds)), flush=True)
+                              arena_seconds=arena_seconds, teaching=teaching, teacher_done=teacher_done,
+                              ema_decay=decay)), flush=True)
         if args.smoke:
             assert stats["completed"] > 0 and stats["full_samples"] > 0
-            assert stats["started"] == stats["completed"] + stats["truncated"] == args.games
+            assert stats["started"] == stats["completed"] + stats["truncated"] == wave_games
             assert stats["eval_rows"] > 0 and stats["mean_leaf_batch"] > 0
             assert np.isfinite(fresh_ce)
             assert all(np.isfinite(v) for m in metrics for v in m.values())
@@ -268,7 +323,9 @@ def main():
                         torch_rng=torch.get_rng_state(), scheduler=scheduler.state_dict(),
                         schedule_config=schedule_config, total_updates=total_updates,
                         cuda_rng=torch.cuda.get_rng_state(device) if device.type == 'cuda' else None,
-                        replay_budget=asdict(budget), **replay_state), report, latest=args.auto_resume)
+                        replay_budget=asdict(budget), ema_model=ema.state_dict() if ema is not None else None,
+                        ema_decay=decay, teacher_spec=teacher_spec, teacher_done=teacher_done,
+                        **replay_state), report, latest=args.auto_resume)
         if args.smoke and iteration == target_iteration:
             assert path.is_file() and checkpoints.best_path.is_file()
             assert len(list(args.output.glob("iteration-*.pt"))) == 1

@@ -7,6 +7,7 @@ pub mod deployment;
 pub mod endgame;
 pub mod game;
 pub mod mcts;
+pub mod ownership;
 pub mod pool;
 pub mod rng;
 
@@ -20,6 +21,30 @@ use crate::game::{WorldState, OBS_SIZE};
 type CardRow = (u8, u8, u8, [u8; 5]);
 type NobleRow = (u8, [u8; 5]);
 type MatchRow = (Option<Vec<f64>>, Vec<u8>, u32, [f64; 2]);
+
+#[pyfunction]
+fn gem_action_counts() -> Vec<[u8; 6]> {
+    (30..60)
+        .map(actions::gems_taken)
+        .chain(actions::DISCARDS)
+        .collect()
+}
+
+#[pyfunction]
+fn ownership_labels(py: Python<'_>, rows: &[u8], actions: &[u8]) -> PyResult<Py<PyBytes>> {
+    if rows.len() != actions.len() * OBS_SIZE {
+        return Err(PyValueError::new_err("wrong ownership trajectory length"));
+    }
+    // Called with native observations and actions from completed games.
+    let labels = ownership::labels(
+        rows.as_chunks::<OBS_SIZE>()
+            .0
+            .iter()
+            .zip(actions)
+            .map(|(&r, &a)| (r, a)),
+    );
+    Ok(PyBytes::new(py, labels.as_flattened()).unbind())
+}
 
 #[pyfunction]
 fn cards() -> Vec<CardRow> {
@@ -205,6 +230,8 @@ fn solo_turns(py: Python<'_>, seed: u64, limit: u32) -> Option<u32> {
 #[pymodule]
 fn _engine(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cards, m)?)?;
+    m.add_function(wrap_pyfunction!(gem_action_counts, m)?)?;
+    m.add_function(wrap_pyfunction!(ownership_labels, m)?)?;
     m.add_function(wrap_pyfunction!(nobles, m)?)?;
     m.add_function(wrap_pyfunction!(play_match, m)?)?;
     m.add_function(wrap_pyfunction!(observation_search, m)?)?;
