@@ -15,6 +15,7 @@ import torch
 
 from splendor_zero.arena.agents import Baseline, Neural, paired_agents
 from splendor_zero.arena.plugin import Plugin
+from splendor_zero.arena.analytics import enrich
 from splendor_zero.engine import GameBatch
 from splendor_zero.inference import SplendorAgent
 from splendor_zero.nn.onnx_runtime import load_checkpoint
@@ -146,6 +147,34 @@ def publish(path, report):
         temporary.replace(path)
 
 
+def scoreboard(report):
+    def number(x, digits=3):
+        return "N/A" if x is None else f"{x:.{digits}f}"
+    def interval(x):
+        return "N/A" if x is None else f"[{number(x[0])}, {number(x[1])}]"
+    a,b = report["agent_a"],report["agent_b"]
+    lines = ["# Paired duplicate Arena", "",
+             f"A: {a['type']} ({a.get('plugin',{}).get('name','internal')}); "
+             f"B: {b['type']} ({b.get('plugin',{}).get('name','internal')})", "",
+             f"Pairs: {report['completed_pairs']}/{report['pairs']}; "
+             f"A W-D-L: {report['wins']}-{report['draws']}-{report['losses']}; "
+             f"unfinished: {report['unfinished']}", "",
+             f"A score: {number(report['score_rate'])}; 95% CI: {interval(report['ci95'])}",
+             f"Elo delta (A-B): {number(report['elo_delta'],1)}; 95% CI: {interval(report['elo_ci95'])}",
+             f"Paired permutation p (two-sided): {number((report['permutation_p'] or {}).get('two_sided'),6)}",
+             f"Mean player turns: {number(report['mean_player_turns'])}; "
+             f"A-B mean points: {number(report['mean_score_diff'])}", "",
+             "| Metric | A | B |", "|---|---:|---:|"]
+    for kind in ("microstep","turn"):
+        for metric in ("mean","p50","p95","max"):
+            lines.append(f"| {kind} {metric} (s) | " +
+                         " | ".join(number(report["latency"][side][kind][metric],6) for side in ("A","B"))+" |")
+    for key in report["action_profile"]["A"]:
+        lines.append(f"| {key}/game | " +
+                     " | ".join(number(report["action_profile"][side][key]) for side in ("A","B"))+" |")
+    return "\n".join(lines)+"\n"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for side in ("a", "b"):
@@ -155,31 +184,65 @@ def main(argv=None):
     parser.add_argument("--rng-seed", type=int, default=0)
     parser.add_argument("--limit", type=int, default=400)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--warmup-pairs", type=int, default=0)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--summary-md", type=Path)
     parser.add_argument("--plugin-timeout", type=float, default=120)
     args = parser.parse_args(argv)
     if args.pairs < 1 or args.limit < 1 or not 0 <= args.seed < args.seed+args.pairs <= 2**64 or args.rng_seed < 0:
         parser.error("invalid pairs, seeds or turn limit")
+    if args.warmup_pairs < 0 or args.warmup_pairs > 2**64-args.pairs:
+        parser.error("invalid warmup count")
+    if args.resume and (args.output is None or not args.output.is_file()):
+        parser.error("--resume requires an existing --output report")
+    if not args.resume and args.output is not None and args.output.exists():
+        parser.error("output exists; use --resume or a different path")
     with ExitStack() as stack:
         a, config_a = build(args, "a", stack)
         b, config_b = build(args, "b", stack)
         provenance = dict(agent_a=config_a, agent_b=config_b, git_commit=git_commit(),
                           seed=args.seed, rng_seed=args.rng_seed, limit=args.limit,
-                          requested_pairs=args.pairs, rules="splendor-zero-v1")
+                          warmup_pairs=args.warmup_pairs, requested_pairs=args.pairs,
+                          rules="splendor-zero-v1", protocol=1, report_schema=1)
+        previous = []
+        prior_wall = 0.
+        if args.resume:
+            saved = json.loads(args.output.read_text(encoding="utf-8"))
+            if any(saved.get(k) != v for k,v in provenance.items()):
+                raise ValueError("resume configuration/provenance differs from saved report")
+            previous = saved["games"]
+            if len(previous)%2 or len(previous)>2*args.pairs:
+                raise ValueError("resume report does not contain whole pairs")
+            expected = [(args.seed+i//2,i%2) for i in range(len(previous))]
+            if [(g["seed"],g["a_seat"]) for g in previous] != expected:
+                raise ValueError("resume report has incorrect pair sequence")
+            prior_wall = saved.get("wall_seconds",0.)
+        if args.warmup_pairs and len(previous)<2*args.pairs:
+            # Disjoint board seeds and RNG stream, never counted in report.
+            warm_seeds = ((args.seed+args.pairs+i) % 2**64 for i in range(args.warmup_pairs))
+            paired_agents(a,b,warm_seeds,limit=args.limit,bootstrap=0,
+                          rng_seed=args.rng_seed+1,game_index_offset=-2*args.warmup_pairs)
         started = perf_counter()
 
         def update(report):
-            report.update(provenance, status="running", wall_seconds=perf_counter()-started)
-            publish(args.output, report)
-            print(json.dumps({k: report[k] for k in
-                  ("pairs", "wins", "draws", "losses", "unfinished", "score_rate",
-                   "mean_player_turns", "seconds_per_turn")}, allow_nan=False), flush=True)
+            enrich(report)
+            report.update(provenance,status="running",wall_seconds=prior_wall+perf_counter()-started)
+            publish(args.output,report)
+            print(json.dumps({k:report[k] for k in
+                  ("pairs","wins","draws","losses","unfinished","score_rate",
+                   "mean_player_turns","seconds_per_turn")},allow_nan=False),flush=True)
 
-        result = paired_agents(a, b, range(args.seed, args.seed+args.pairs),
-                               limit=args.limit, rng_seed=args.rng_seed, on_pair=update)
-    result.update(provenance, status="complete", wall_seconds=perf_counter()-started)
-    publish(args.output, result)
-    if args.output is None:
-        print(json.dumps(result, indent=2, allow_nan=False))
+        result = paired_agents(a,b,range(args.seed+len(previous)//2,args.seed+args.pairs),
+                               limit=args.limit,rng_seed=args.rng_seed,on_pair=update,
+                               previous_games=previous,telemetry=True)
+    enrich(result)
+    result.update(provenance,status="complete",wall_seconds=prior_wall+perf_counter()-started)
+    publish(args.output,result)
+    summary = scoreboard(result)
+    if args.summary_md:
+        args.summary_md.parent.mkdir(parents=True,exist_ok=True)
+        args.summary_md.write_text(summary,encoding="utf-8")
+    print(summary,end="",flush=True)
     return result
 
 

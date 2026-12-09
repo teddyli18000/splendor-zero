@@ -26,7 +26,7 @@ class Plugin:
         self.io = ThreadPoolExecutor(max_workers=1)
         self.closed = False
         try:
-            info = self._request(dict(op="init", obs_size=OBS_SIZE, action_count=ACTION_COUNT,
+            info = self._request(dict(op="init", protocol=1, obs_size=OBS_SIZE, action_count=ACTION_COUNT,
                                       cards=_engine.cards(), nobles=_engine.nobles()))
             if (info.get("ok") is not True or not isinstance(info.get("name"), str)
                     or not info["name"].strip() or not isinstance(info.get("config"), dict)):
@@ -72,6 +72,18 @@ class Plugin:
         except BaseException:
             self._terminate()
             raise
+
+    def _ack(self, **message):
+        response = self._request(message)
+        if response.get("ok") is not True:
+            self._terminate()
+            raise PluginError(f"plugin {message['op']} did not acknowledge")
+
+    def game_start(self, game_index, seed, seat):
+        self._ack(op="game_start", game_index=game_index, seed=seed, seat=seat)
+
+    def game_end(self, result):
+        self._ack(op="game_end", outcome=result["outcome"], scores=result["scores"])
 
     def choose(self, decision, rng):
         response = self._request(dict(op="act",

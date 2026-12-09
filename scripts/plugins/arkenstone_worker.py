@@ -48,7 +48,7 @@ def make_catalog(cards, nobles, args):
 
 
 def initialize(args, message):
-    if message.get("op") != "init" or (message.get("obs_size"), message.get("action_count")) != (494, 149):
+    if message.get("op") != "init" or message.get("protocol") != 1 or (message.get("obs_size"), message.get("action_count")) != (494, 149):
         raise ValueError("expected Splendor-Zero V1 init")
     sys.path.insert(0, str(args.arkenstone_repo.resolve()))
     import numpy as np
@@ -117,6 +117,10 @@ def main():
             message = json.loads(line)
             if message["op"] == "close":
                 return
+            if message["op"] in ("game_start", "game_end"):
+                # Upstream adapter constructs a fresh search per decision.
+                send(dict(ok=True))
+                continue
             if message["op"] != "act":
                 raise ValueError("expected act or close")
             with contextlib.redirect_stdout(sys.stderr):
