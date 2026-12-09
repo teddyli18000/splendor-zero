@@ -69,6 +69,9 @@ def play(a, b, seed, agent_seeds, limit=400):
     seconds = [0., 0.]
     turn_counts = [0, 0]
     agents = (a, b)
+    for agent, agent_seed in zip(agents, agent_seeds):
+        if hasattr(agent, 'start_game'):
+            agent.start_game(agent_seed)
     while True:
         obs, masks = batch.observations()
         row, mask = obs[0], masks[0]
@@ -91,7 +94,7 @@ def play(a, b, seed, agent_seeds, limit=400):
         turn_counts[seat] += turn_number(after[0]) - turns
 
 
-def paired_agents(a, b, seeds, limit=400, bootstrap=2000, rng_seed=0):
+def paired_agents(a, b, seeds, limit=400, bootstrap=2000, rng_seed=0, on_pair=None):
     """Agent A perspective, independently seeded agents, duplicate setups."""
     rng = np.random.default_rng(rng_seed)
     pairs, games = [], []
@@ -104,6 +107,8 @@ def paired_agents(a, b, seeds, limit=400, bootstrap=2000, rng_seed=0):
             pair.append(None if result["outcome"] is None else result["outcome"][seat])
             games.append(result)
         pairs.append(pair)
+        if on_pair is not None:
+            on_pair(_report(pairs, games.copy(), bootstrap, rng_seed))
     return _report(pairs, games, bootstrap, rng_seed)
 
 

@@ -133,15 +133,26 @@ impl Node {
                 .map(|(p, e)| p - e.visits as f32 / (1 + n) as f32)
                 .collect()
         } else {
+            let q = |e: &Edge| {
+                if e.visits > 0 {
+                    e.sum / e.visits as f32
+                } else {
+                    self.value
+                }
+            };
+            let (min, spread) = if config.q_norm {
+                let min = self.edges.iter().map(q).fold(f32::INFINITY, f32::min);
+                let max = self.edges.iter().map(q).fold(f32::NEG_INFINITY, f32::max);
+                (min, (max - min).max(0.05))
+            } else {
+                (0.0, 1.0)
+            };
             self.edges
                 .iter()
                 .map(|e| {
-                    let q = if e.visits > 0 {
-                        e.sum / e.visits as f32
-                    } else {
-                        self.value
-                    };
-                    q + 1.5 * e.prior * ((1 + n) as f32).sqrt() / (1 + e.visits) as f32
+                    // Default c_scale=.5 and q_norm=none preserve legacy PUCT.
+                    let value = (q(e) - min) / spread * (2.0 * config.c_scale);
+                    value + 1.5 * e.prior * ((1 + n) as f32).sqrt() / (1 + e.visits) as f32
                 })
                 .collect()
         };

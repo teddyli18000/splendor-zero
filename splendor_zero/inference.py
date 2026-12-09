@@ -19,7 +19,7 @@ class SplendorAgent:
     """
     def __init__(self, evaluate, *, seconds=5.0, safety=0.05, trees=8,
                  sims_per_tree=2048, seed=42, clock=perf_counter, crn=False,
-                 endgame=True, cache_size=16384, early_stop=True):
+                 endgame=True, cache_size=16384, early_stop=True, c_scale=0.5, q_norm='none'):
         if not 0 < seconds <= 3600 or not 0 <= safety < seconds or trees < 1 or sims_per_tree < 1 or cache_size < 0:
             raise ValueError("invalid inference budget")
         self.evaluate = evaluate
@@ -28,6 +28,9 @@ class SplendorAgent:
         self.rng = np.random.default_rng(seed)
         self.clock = clock
         self.crn, self.endgame, self.early_stop = crn, endgame, early_stop
+        if not np.isfinite(c_scale) or c_scale < 0 or q_norm not in ('none', 'minmax'):
+            raise ValueError('invalid PUCT tuning')
+        self.search_options = (50.0, c_scale, q_norm, [16] * trees, 0.0)
         self.cache_size = cache_size
         self.batch_seconds = 0.0
         self.reset()
@@ -131,7 +134,7 @@ class SplendorAgent:
             action, reason = proven, 'proven_win'
         elif len(legal) > 1 and self.clock() + self.batch_seconds < stop:
             seeds = [int(x) for x in self.rng.integers(0, 2**64, self.trees, dtype=np.uint64)]
-            search = _engine.observation_search(row, [self.sims_per_tree] * self.trees, seeds, self.crn)
+            search = _engine.observation_search(row, [self.sims_per_tree] * self.trees, seeds, self.crn, self.search_options)
             reason = 'search'
             while self.clock() + self.batch_seconds < stop:
                 tick = self.clock()
