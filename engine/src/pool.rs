@@ -101,9 +101,18 @@ impl Game {
         let decisions = self.trajectory.len();
         let records = outcome.map(|outcome| {
             let scores = self.world.scores();
-            let ownership = cfg.ownership.then(|| crate::ownership::labels(
-                self.trajectory.iter().map(|step| (step.obs, step.action))));
-            let mut bytes = Vec::with_capacity(decisions * (ROW_SIZE + if cfg.ownership { crate::ownership::LABELS } else { 0 }));
+            let ownership = cfg.ownership.then(|| {
+                crate::ownership::labels(self.trajectory.iter().map(|step| (step.obs, step.action)))
+            });
+            let mut bytes = Vec::with_capacity(
+                decisions
+                    * (ROW_SIZE
+                        + if cfg.ownership {
+                            crate::ownership::LABELS
+                        } else {
+                            0
+                        }),
+            );
             for (index, step) in self.trajectory.drain(..).enumerate() {
                 let actor = step.obs[1] as usize;
                 let before = u32::from_le_bytes(step.obs[4..8].try_into().unwrap());
@@ -132,7 +141,9 @@ impl Game {
                 bytes.extend(((turns - before) as f32).to_le_bytes());
                 bytes.extend((scores[actor] as f32 - other as f32).to_le_bytes());
                 bytes.push(u8::from(full));
-                if let Some(labels) = &ownership { bytes.extend(labels[index]); }
+                if let Some(labels) = &ownership {
+                    bytes.extend(labels[index]);
+                }
             }
             bytes
         });
@@ -412,7 +423,10 @@ mod tests {
         assert_eq!(finished.len(), 5);
         for game in &finished {
             if let Some(rows) = &game.records {
-                assert_eq!(rows.len(), (ROW_SIZE + crate::ownership::LABELS) * game.decisions);
+                assert_eq!(
+                    rows.len(),
+                    (ROW_SIZE + crate::ownership::LABELS) * game.decisions
+                );
             }
         }
         finished

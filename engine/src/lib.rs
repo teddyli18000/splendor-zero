@@ -24,7 +24,10 @@ type MatchRow = (Option<Vec<f64>>, Vec<u8>, u32, [f64; 2]);
 
 #[pyfunction]
 fn gem_action_counts() -> Vec<[u8; 6]> {
-    (30..60).map(actions::gems_taken).chain(actions::DISCARDS).collect()
+    (30..60)
+        .map(actions::gems_taken)
+        .chain(actions::DISCARDS)
+        .collect()
 }
 
 #[pyfunction]
@@ -33,8 +36,13 @@ fn ownership_labels(py: Python<'_>, rows: &[u8], actions: &[u8]) -> PyResult<Py<
         return Err(PyValueError::new_err("wrong ownership trajectory length"));
     }
     // Called with native observations and actions from completed games.
-    let labels = ownership::labels(rows.chunks_exact(OBS_SIZE).zip(actions)
-        .map(|(r, &a)| (r.try_into().unwrap(), a)));
+    let labels = ownership::labels(
+        rows.as_chunks::<OBS_SIZE>()
+            .0
+            .iter()
+            .zip(actions)
+            .map(|(&r, &a)| (r, a)),
+    );
     Ok(PyBytes::new(py, labels.as_flattened()).unbind())
 }
 

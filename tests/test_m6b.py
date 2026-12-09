@@ -145,3 +145,12 @@ def test_teacher_warm_start(tmp_path):
     state = torch.load(output/"latest.pt",weights_only=False)
     assert state["config"]["arch_version"]==3 and state["teacher_done"]==4
     assert state["ema_model"] is not None and state["replay_schema"]=="m6b-replay-983-v2"
+
+
+def test_v3_static_graph_capture():
+    model = SetAttention(ModelConfig(32,1,4,3)).eval()
+    obs,mask = map(torch.tensor,GameBatch(2,[7,8]).observations())
+    compiled = torch.compile(model,backend="eager",fullgraph=True,dynamic=False)
+    with torch.no_grad():
+        for a,b in zip(model(obs,mask),compiled(obs,mask)):
+            torch.testing.assert_close(a,b)

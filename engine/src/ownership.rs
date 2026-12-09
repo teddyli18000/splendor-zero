@@ -7,7 +7,9 @@ pub const NOBLE_NONE: u8 = 4;
 
 /// Each row is the observation immediately before its action. The horizon
 /// includes the current turn and the next three, regardless of microsteps.
-pub fn labels(rows: impl DoubleEndedIterator<Item = ([u8; OBS_SIZE], u8)> + ExactSizeIterator) -> Vec<[u8; LABELS]> {
+pub fn labels(
+    rows: impl DoubleEndedIterator<Item = ([u8; OBS_SIZE], u8)> + ExactSizeIterator,
+) -> Vec<[u8; LABELS]> {
     let mut result = vec![[EMPTY; LABELS]; rows.len()];
     let mut cards = [None; 90];
     let mut nobles = [None; 10];
@@ -25,13 +27,15 @@ pub fn labels(rows: impl DoubleEndedIterator<Item = ([u8; OBS_SIZE], u8)> + Exac
         let relative = |seat| (seat + players - actor) % players;
         for (slot, &id) in row[22..34].iter().enumerate() {
             if id != EMPTY {
-                result[i][slot] = cards[id as usize].filter(|(t, _, _)| *t - turn < 4)
+                result[i][slot] = cards[id as usize]
+                    .filter(|(t, _, _)| *t - turn < 4)
                     .map_or(CARD_NONE, |(_, seat, kind)| relative(seat) + kind);
             }
         }
         for (slot, &id) in row[17..22].iter().enumerate() {
             if id != EMPTY {
-                result[i][12+slot] = nobles[id as usize].filter(|(t, _)| *t - turn < 4)
+                result[i][12 + slot] = nobles[id as usize]
+                    .filter(|(t, _)| *t - turn < 4)
                     .map_or(NOBLE_NONE, |(_, seat)| relative(seat));
             }
         }
@@ -56,17 +60,21 @@ mod tests {
 
     #[test]
     fn identity_horizon_and_relative_seats() {
-        let rows = vec![(row(0,0,2),60), (row(1,1,2),15),
-                        (row(1,1,3),61), (row(1,1,3),144),
-                        (row(4,1,3),0)];
+        let rows = vec![
+            (row(0, 0, 2), 60),
+            (row(1, 1, 2), 15),
+            (row(1, 1, 3), 61),
+            (row(1, 1, 3), 144),
+            (row(4, 1, 3), 0),
+        ];
         let result = labels(rows.into_iter());
-        assert_eq!(result[0][0],5); // seat 1 reserves card 2
-        assert_eq!(result[1][0],4); // own reserve
-        assert_eq!(result[2][0],0); // own purchase of different card in same slot
-        assert_eq!(result[0][12],1);
-        assert_eq!(result[2][12],0);
-        assert_eq!(result[0][1],EMPTY);
-        let result = labels(vec![(row(0,0,3),60),(row(4,1,3),0)].into_iter());
-        assert_eq!(result[0][0],CARD_NONE);
+        assert_eq!(result[0][0], 5); // seat 1 reserves card 2
+        assert_eq!(result[1][0], 4); // own reserve
+        assert_eq!(result[2][0], 0); // own purchase of different card in same slot
+        assert_eq!(result[0][12], 1);
+        assert_eq!(result[2][12], 0);
+        assert_eq!(result[0][1], EMPTY);
+        let result = labels(vec![(row(0, 0, 3), 60), (row(4, 1, 3), 0)].into_iter());
+        assert_eq!(result[0][0], CARD_NONE);
     }
 }
