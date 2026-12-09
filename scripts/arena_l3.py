@@ -25,6 +25,8 @@ def main():
     parser.add_argument("--worlds", type=int, default=4)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--bf16", action="store_true")
+    parser.add_argument("--crn", action="store_true")
+    parser.add_argument("--endgame", action="store_true")
     args = parser.parse_args()
     if args.opponent == "spendoo-zero":
         spendoo_zero_unavailable()
@@ -33,7 +35,7 @@ def main():
     device = torch.device(args.device)
     model = load_checkpoint(args.checkpoint, device)
     neural = Neural(model, device, args.sims, "gumbel", args.bf16,
-                    SearchConfig(c_scale=0.3, gumbel_scale=0.0))
+                    SearchConfig(c_scale=0.3, gumbel_scale=0.0, crn=args.crn), args.endgame)
     with LocalWorker(args.upstream_python, args.checkout, args.upstream_checkpoint, args.sims) as worker:
         adapter = Cestpasphoto(worker, worker.catalog, args.worlds)
         result = paired_agents(neural, External(adapter), range(args.seed, args.seed+args.pairs))
@@ -41,7 +43,7 @@ def main():
                           checkpoint_sha256=hashlib.sha256(args.checkpoint.read_bytes()).hexdigest(),
                           upstream_sha256=hashlib.sha256(args.upstream_checkpoint.read_bytes()).hexdigest(),
                           neural_sims=args.sims, upstream_sims_per_world=args.sims,
-                          worlds=args.worlds, seed=args.seed, rules="M1 strict; restricted L3 root")))
+                          worlds=args.worlds, seed=args.seed, crn=args.crn, endgame=args.endgame, rules="M1 strict; restricted L3 root")))
 
 
 if __name__ == "__main__":

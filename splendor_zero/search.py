@@ -17,6 +17,7 @@ class SearchConfig:
     max_considered_fast: int = 8
     max_considered_full: int = 16
     gumbel_scale: float = 1.0
+    crn: bool = False
 
     def native(self, candidates):
         return (self.c_visit, self.c_scale, self.q_norm,

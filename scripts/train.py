@@ -3,6 +3,7 @@
 import argparse
 from dataclasses import asdict, replace
 import json
+import signal
 from pathlib import Path
 from time import perf_counter
 
@@ -16,6 +17,7 @@ from splendor_zero.train import fresh_value_ce, train_step
 from splendor_zero.train.checkpoints import Checkpoints
 from splendor_zero.train.schedule import ReplayBudget, lr_scheduler, restore_scheduler
 from splendor_zero.train.replay import Replay
+from splendor_zero.train.persistence import PersistentReplay
 from splendor_zero.train.selfplay import selfplay
 
 
@@ -25,6 +27,10 @@ def main():
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--bf16", action="store_true")
     parser.add_argument("--iterations", type=int, default=100)
+    parser.add_argument("--target-iterations", type=int, help="absolute final iteration")
+    parser.add_argument("--auto-resume", action="store_true", help="resume latest.pt and committed mmap replay")
+    parser.add_argument("--crn", action="store_true")
+    parser.add_argument("--arena-endgame", action="store_true")
     parser.add_argument("--games", type=int, default=1024)
     parser.add_argument("--pool-slots", type=int, default=256, help="0 selects the synchronous reference path")
     parser.add_argument("--arch-version", type=int, choices=(1, 2), default=2)
@@ -95,6 +101,26 @@ def main():
         parser.error("double-buffer requires --pool-slots 0; pool-slots must be nonnegative")
     if args.compile and (args.device == "cpu" or args.eval_only):
         parser.error("--compile requires CUDA self-play")
+    if args.target_iterations is not None and args.target_iterations <= 0:
+        parser.error("target-iterations must be positive")
+    if args.auto_resume and args.replay_path:
+        parser.error("--auto-resume manages replay snapshots inside --output; omit --replay-path")
+    if args.auto_resume and args.eval_only:
+        parser.error("--auto-resume is for training")
+    auto_latest = False
+    if args.auto_resume:
+        latest = args.output / "latest.pt"
+        if latest.is_file():
+            args.resume = latest
+            auto_latest = True
+        elif args.resume is None:
+            # Upgrade an existing M5 directory without choosing a filename.
+            numbered = [p for p in args.output.glob("iteration-*.pt")
+                        if p.stem.removeprefix("iteration-").isdigit()]
+            if numbered:
+                args.resume = max(numbered, key=lambda p: int(p.stem.split("-")[1]))
+        if args.target_iterations is None:
+            args.target_iterations = args.iterations
     if args.eval_only and not args.resume:
         parser.error("--eval-only requires --resume checkpoint")
     device = torch.device(args.device)
@@ -109,12 +135,12 @@ def main():
     model = SetAttention(config).to(device)
     search_config = SearchConfig(args.c_visit, args.c_scale, args.q_norm,
                                  args.max_considered_fast, args.max_considered_full,
-                                 args.gumbel_scale)
+                                 args.gumbel_scale, args.crn)
     arena_config = replace(search_config, gumbel_scale=args.arena_gumbel_scale)
 
     def evaluate():
         return paired_agents_batched(
-            Neural(model, device, args.arena_sims, args.search_mode, args.bf16, arena_config),
+            Neural(model, device, args.arena_sims, args.search_mode, args.bf16, arena_config, args.arena_endgame),
             Baseline(args.arena_sims if args.arena_opponent == "l2" else 0),
             range(args.arena_seed, args.arena_seed + args.arena_pairs),
             limit=args.arena_limit, bootstrap=200 if args.smoke else 2000)
@@ -136,8 +162,9 @@ def main():
     if checkpoint:
         model.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
-        for group in optimizer.param_groups:
-            group["weight_decay"] = args.weight_decay
+        if not auto_latest:
+            for group in optimizer.param_groups:
+                group["weight_decay"] = args.weight_decay
         if checkpoint.get("scheduler") is not None:
             restore_scheduler(scheduler, checkpoint["scheduler"])
         else:
@@ -146,19 +173,48 @@ def main():
                 group["lr"] = rate
         rng.bit_generator.state = checkpoint["rng"]
         torch.set_rng_state(checkpoint["torch_rng"])
+        if device.type == "cuda" and checkpoint.get("cuda_rng") is not None:
+            torch.cuda.set_rng_state(checkpoint["cuda_rng"], device)
         first_iteration = checkpoint["iteration"]
     args.output.mkdir(parents=True, exist_ok=True)
     checkpoints = Checkpoints(args.output, args.keep_last)
-    replay = Replay(args.capacity, args.replay_path)
+    if auto_latest:
+        checkpoints.reconcile_latest(checkpoint)
+    replay = (PersistentReplay(args.capacity, args.output, checkpoint if auto_latest else None)
+              if args.auto_resume else Replay(args.capacity, args.replay_path))
+    restored = args.auto_resume and replay.restored
     budget = ReplayBudget(args.replay_ratio, args.warmup_games)
-    total_updates = 0
+    if restored:
+        budget.completed = checkpoint["replay_budget"]["completed"]
+        budget.credit = checkpoint["replay_budget"]["credit"]
+    total_updates = checkpoint.get("total_updates", 0) if checkpoint else 0
+    target_iteration = (args.target_iterations if args.target_iterations is not None
+                        else first_iteration + args.iterations)
+    stop_requested = False
+
+    def pause(_signum, _frame):
+        nonlocal stop_requested
+        if stop_requested:
+            raise KeyboardInterrupt
+        stop_requested = True
+        print("Pause requested; committing current iteration before exit. Ctrl+C again aborts it.",
+              flush=True)
+
+    if args.auto_resume:
+        signal.signal(signal.SIGINT, pause)
+        signal.signal(signal.SIGTERM, pause)
     evaluator = LeafEvaluator(model, device, args.bf16,
                               min(args.games, args.pool_slots) if args.pool_slots else args.games,
                               compile=args.compile)
     print(json.dumps(dict(parameters=sum(p.numel() for p in model.parameters()),
                           replay_bytes=replay.nbytes, device=str(device),
-                          arch_version=config.arch_version, pool_slots=args.pool_slots, compile=args.compile)), flush=True)
-    for iteration in range(first_iteration + 1, first_iteration + args.iterations + 1):
+                          arch_version=config.arch_version, pool_slots=args.pool_slots, compile=args.compile,
+                          resumed_iteration=first_iteration, target_iteration=target_iteration,
+                          replay_restored=bool(restored), replay_size=replay.size,
+                          warmup_completed=budget.completed)), flush=True)
+    for iteration in range(first_iteration + 1, target_iteration + 1):
+        if stop_requested:
+            break
         start = perf_counter()
         stats = selfplay(model, replay, rng, device, games=args.games, players=args.players,
                          fast=args.fast, full=args.full, full_prob=args.full_prob,
@@ -202,18 +258,24 @@ def main():
             assert stats["eval_rows"] > 0 and stats["mean_leaf_batch"] > 0
             assert np.isfinite(fresh_ce)
             assert all(np.isfinite(v) for m in metrics for v in m.values())
-            if iteration == first_iteration + 1:
+            if iteration == 1:
                 assert updates == 0
-            if iteration == first_iteration + args.iterations:
+            if iteration == target_iteration:
                 assert total_updates > 0 and report is not None and report["unfinished"] == 0
+        replay_state = replay.snapshot() if args.auto_resume else {}
         path = checkpoints.save(dict(config=asdict(config), model=model.state_dict(), optimizer=optimizer.state_dict(),
                         iteration=iteration, rng=rng.bit_generator.state,
                         torch_rng=torch.get_rng_state(), scheduler=scheduler.state_dict(),
-                        schedule_config=schedule_config), report)
-        if args.smoke and iteration == first_iteration + args.iterations:
+                        schedule_config=schedule_config, total_updates=total_updates,
+                        cuda_rng=torch.cuda.get_rng_state(device) if device.type == 'cuda' else None,
+                        replay_budget=asdict(budget), **replay_state), report, latest=args.auto_resume)
+        if args.smoke and iteration == target_iteration:
             assert path.is_file() and checkpoints.best_path.is_file()
             assert len(list(args.output.glob("iteration-*.pt"))) == 1
             print("SMOKE_OK", flush=True)
+        if stop_requested:
+            print(json.dumps(dict(paused_at=iteration)), flush=True)
+            break
 
 
 if __name__ == "__main__":

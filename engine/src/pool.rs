@@ -25,6 +25,7 @@ struct Settings {
     config: Config,
     fast_m: usize,
     full_m: usize,
+    crn: bool,
 }
 
 struct Move {
@@ -69,7 +70,7 @@ impl Game {
         config.max_considered = if full { cfg.full_m } else { cfg.fast_m };
         let budget = if full { cfg.full } else { cfg.fast };
         (
-            Search::new(root.clone(), budget, cfg.mode, rng.next_u64(), config),
+            Search::new(root.clone(), budget, cfg.mode, rng.next_u64(), config).with_crn(cfg.crn),
             full,
         )
     }
@@ -262,6 +263,8 @@ impl SelfPlayPool {
 #[pymethods]
 impl SelfPlayPool {
     #[new]
+    #[allow(clippy::too_many_arguments)] // Preserve the Python constructor's existing arguments.
+    #[pyo3(signature = (players, seeds, slots, budgets, limit, mode, options, crn=false))]
     fn new(
         players: usize,
         seeds: Vec<u64>,
@@ -270,6 +273,7 @@ impl SelfPlayPool {
         limit: u32,
         mode: &str,
         options: (f32, f32, String, usize, usize, f32),
+        crn: bool,
     ) -> PyResult<Self> {
         let (fast, full, full_prob) = budgets;
         let (c_visit, c_scale, q_norm, fast_m, full_m, gumbel_scale) = options;
@@ -303,6 +307,7 @@ impl SelfPlayPool {
             mode,
             fast_m,
             full_m,
+            crn,
             config: Config {
                 c_visit,
                 c_scale,
@@ -373,6 +378,7 @@ mod tests {
             config: Config::default(),
             fast_m: 2,
             full_m: 4,
+            crn: true,
         };
         let mut pool = SelfPlayPool::build(cfg, vec![42, 43, 44, 45, 46], slots);
         let mut finished = Vec::new();

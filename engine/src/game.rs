@@ -534,6 +534,36 @@ impl WorldState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn tiny_world(o: &ActorObservation, decks: [Vec<u8>; 3], hidden: [u8; 3]) -> Self {
+        let players = o
+            .players
+            .iter()
+            .map(|p| Player {
+                gems: p.gems,
+                bought: p.bought.clone(),
+                nobles: p.nobles.clone(),
+                reserved: std::array::from_fn(|i| {
+                    p.reserved[i].map(|r| Reserved {
+                        id: r.id.unwrap_or(hidden[i]),
+                        hidden: r.hidden,
+                    })
+                }),
+            })
+            .collect();
+        Self {
+            players,
+            decks,
+            actor: o.actor,
+            phase: o.phase,
+            turns: o.turns,
+            final_round: o.final_round,
+            bank: o.bank,
+            board: o.board,
+            nobles: o.nobles,
+        }
+    }
+
     pub fn check_invariants(&self) {
         let mut counts = [0; 90];
         for (tier, deck) in self.decks.iter().enumerate() {
