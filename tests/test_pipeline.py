@@ -1,5 +1,10 @@
 """Continuous A/B collection and wave-barrier learner regressions."""
 from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -127,3 +132,27 @@ def test_cuda_static_graph_reads_new_weights_and_tail():
     assert all(not torch.equal(a[:1],b) for a,b in zip(old,new))
     assert all(g is b.graph for g,b in zip(graphs,evaluator.buffers))
     assert evaluator.eval_rows == 6 and evaluator.padded_rows == 10
+
+
+def test_frozen_benchmark_smoke(tmp_path):
+    torch.manual_seed(7)
+    model = SetAttention(ModelConfig(32,1,4,3))
+    ckpt = tmp_path/"tiny.pt"
+    torch.save(dict(config=vars(model.config),model=model.state_dict()),ckpt)
+    out = tmp_path/"bench.json"
+    script = Path(__file__).resolve().parents[1]/"scripts"/"bench_pipeline.py"
+    result = subprocess.run([sys.executable,str(script),str(ckpt),"--device","cpu",
+                             "--games","2","--slots","1","--waves","1",
+                             "--fast","1","--full","2","--crn","--output",str(out)],
+                            env=dict(os.environ,OMP_NUM_THREADS="1",MKL_NUM_THREADS="1",RAYON_NUM_THREADS="2"),
+                            text=True,capture_output=True,timeout=45)
+    assert result.returncode == 0,result.stdout+result.stderr
+    data = json.loads(out.read_text())
+    assert data["config"]["model_config"]["arch_version"] == 3
+    assert len(data["config"]["checkpoint_sha256"]) == 64
+    assert [(w["pools"],w["warmup"]) for w in data["waves"]] == [(1,True),(1,False),(2,True),(2,False)]
+    for row in data["waves"]:
+        assert row["active_pools"] == row["pools"]
+        assert row["completed"]+row["truncated"]==2
+        assert row["simulations_per_second"] > 0
+        assert row["nn_rows_per_second"] > 0

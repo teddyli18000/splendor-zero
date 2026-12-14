@@ -260,9 +260,6 @@ def main():
         if args.pool_slots and args.double_buffer:
             return PipelineEvaluator(network, device, args.bf16, (capacity+1)//2,
                                      compile=args.compile)
-        if args.pool_slots and args.compile:
-            return PipelineEvaluator(network, device, args.bf16, capacity,
-                                     compile=True, pools=1)
         return LeafEvaluator(network, device, args.bf16, capacity, compile=args.compile)
     evaluator = make_evaluator(actor)
     teacher_evaluator = make_evaluator(teacher) if teacher is not None else None

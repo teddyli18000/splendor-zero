@@ -181,7 +181,10 @@ class StaticLeafBuffer:
     def _capture(self):
         started = perf_counter()
         # Warm up compilation and allocator on the capture stream with valid rows.
-        with autocast(self.device, self.bf16):
+        # Casts must be captured, not cached across warmup and graph capture:
+        # the underlying FP32 actor weights change in-place at wave barriers.
+        with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.bf16,
+                            cache_enabled=False):
             for _ in range(3):
                 self.forward(self.dev_obs, self.dev_mask)
             self.stream.synchronize()

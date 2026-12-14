@@ -29,7 +29,11 @@ PCIe, tails are padded on device. The GPU owner records CUDA events
 around H2D/forward/D2H; D2H event synchronization precedes response byte
 copy and host buffer reuse. Python/Rust transport still has bounded copies:
 this is **not** zero-copy. --compile uses static compiled forward and an
-explicit CUDA Graph per buffer in the continuous path. Capture setup is
+explicit CUDA Graph per buffer in the A/B path; autocast weight caching
+is disabled during capture so in-place weight refresh reaches the graph.
+The single-pool training path retains the original LeafEvaluator and its
+compiled reduce-overhead mode. The frozen benchmark uses the same static
+buffers for both single- and double-pool arms to isolate scheduling. Capture setup is
 separate from steady-state timing. Without --compile, A/B uses fixed
 CUDA shapes without capture; CPU evaluation is variable batch. No
 second GPU inference caller. CPU CI verifies deterministic evaluator

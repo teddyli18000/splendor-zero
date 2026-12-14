@@ -1,5 +1,6 @@
 """Frozen-model CPU/GPU throughput matrix; no training or checkpoint mutation."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 from time import perf_counter
@@ -34,6 +35,13 @@ def main():
         p.error("positive games/waves/budgets/slots required")
     device = torch.device(args.device)
     model = load_checkpoint(args.checkpoint,device).eval().requires_grad_(False)
+    with args.checkpoint.open('rb') as f:
+        checkpoint_sha256 = hashlib.file_digest(f, 'sha256').hexdigest()
+    provenance = dict(checkpoint=str(args.checkpoint), checkpoint_sha256=checkpoint_sha256,
+                      model_config=vars(model.config), torch_version=str(torch.__version__),
+                      device=str(device), bf16=args.bf16, compile=args.compile, seed=args.seed,
+                      games=args.games, fast=args.fast, full=args.full, full_prob=args.full_prob,
+                      crn=args.crn, c_scale=args.c_scale)
     records = []
     args.output.parent.mkdir(parents=True,exist_ok=True)
     for per_pool in args.slots:
@@ -69,7 +77,7 @@ def main():
                                device_used_at_barrier_bytes=total-free)
                 records.append(row)
                 print(json.dumps(row),flush=True)
-                args.output.write_text(json.dumps(records,indent=2),encoding="utf-8")
+                args.output.write_text(json.dumps(dict(config=provenance, waves=records),indent=2),encoding="utf-8")
             del evaluator
             if device.type=="cuda":
                 torch.cuda.empty_cache()
