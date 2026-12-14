@@ -58,6 +58,7 @@ struct Completed {
     entropy: f64,
     kl: f64,
     records: Option<Vec<u8>>,
+    simulations: u64,
 }
 
 enum Progress {
@@ -159,6 +160,8 @@ impl Game {
             entropy: if records.is_some() { self.entropy } else { 0.0 },
             kl: if records.is_some() { self.kl } else { 0.0 },
             records,
+            simulations: self.full_samples as u64 * u64::from(cfg.full)
+                + (decisions - self.full_samples) as u64 * u64::from(cfg.fast),
         }
     }
 
@@ -203,6 +206,7 @@ pub struct SelfPlayPool {
     slots: Vec<Option<Game>>,
     pending: Vec<usize>,
     completed: Vec<Completed>,
+    simulations: u64,
 }
 
 impl SelfPlayPool {
@@ -218,6 +222,7 @@ impl SelfPlayPool {
             slots,
             pending: Vec::new(),
             completed: Vec::new(),
+            simulations: 0,
         }
     }
 
@@ -235,6 +240,7 @@ impl SelfPlayPool {
             match result {
                 Progress::Leaf(leaf) => leaves.push((i, leaf)),
                 Progress::Finished(game) => {
+                    self.simulations += game.simulations;
                     self.completed.push(game);
                     self.slots[i] = if self.next < self.seeds.len() {
                         let id = self.next;
@@ -362,6 +368,10 @@ impl SelfPlayPool {
         let responses = crate::batch_search::decode_responses(self.pending.len(), logits, values)?;
         py.allow_threads(|| self.submit(responses));
         Ok(())
+    }
+
+    fn simulations(&self) -> u64 {
+        self.simulations
     }
 
     fn drain(&mut self, py: Python<'_>) -> Vec<CompletedRow> {

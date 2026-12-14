@@ -1,6 +1,8 @@
 """Phased self-play, compact replay, AdamW, checkpoint and paired evaluation."""
 
 import argparse
+from copy import deepcopy
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 import json
 import signal
@@ -12,7 +14,8 @@ import torch
 
 from splendor_zero.arena.agents import Baseline, Neural, paired_agents_batched
 from splendor_zero.nn import ModelConfig, SetAttention
-from splendor_zero.search import SearchConfig, LeafEvaluator
+from splendor_zero.search import SearchConfig, LeafEvaluator, PipelineEvaluator
+from splendor_zero.train.async_learner import AsyncLearner
 from splendor_zero.train import fresh_value_ce, train_step
 from splendor_zero.train.ema import EMA
 from splendor_zero.nn.onnx_runtime import load_checkpoint
@@ -71,7 +74,9 @@ def main():
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--limit", type=int, default=200)
     parser.add_argument("--arena-limit", type=int, default=400)
-    parser.add_argument("--double-buffer", action=argparse.BooleanOptionalAction, default=False)
+    parser.add_argument("--double-buffer", action=argparse.BooleanOptionalAction, default=False,
+                        help="split total continuous slots into A/B pools (or legacy sync split)")
+    parser.add_argument("--async-learner", action="store_true", help="train on ordered completed games while actor is frozen")
     parser.add_argument("--keep-last", type=int, default=3)
     parser.add_argument("--arena-every", type=int, default=5)
     parser.add_argument("--arena-pairs", type=int, default=16)
@@ -93,7 +98,6 @@ def main():
         args.lr_warmup_steps, args.lr_cosine_steps = 2, 10
         args.full_prob, args.limit = 0.5, 200
         args.pool_slots = 2
-        args.double_buffer = False
         args.keep_last = 1
         args.arena_every, args.arena_pairs, args.arena_sims = 1, 1, 2
         torch.set_num_threads(1)
@@ -111,8 +115,10 @@ def main():
     if not (np.isfinite(args.value_weight) and args.value_weight >= 0
             and 0 <= args.value_smoothing <= 1 and 0 < args.min_lr_ratio <= 1):
         parser.error("invalid value weight, smoothing or minimum LR ratio")
-    if args.pool_slots < 0 or (args.pool_slots and args.double_buffer):
-        parser.error("double-buffer requires --pool-slots 0; pool-slots must be nonnegative")
+    if args.pool_slots < 0:
+        parser.error("pool-slots must be nonnegative")
+    if args.async_learner and not args.pool_slots:
+        parser.error("--async-learner requires continuous pools")
     if args.compile and (args.device == "cpu" or args.eval_only):
         parser.error("--compile requires CUDA self-play")
     if args.target_iterations is not None and args.target_iterations <= 0:
@@ -246,12 +252,28 @@ def main():
     if args.auto_resume:
         signal.signal(signal.SIGINT, pause)
         signal.signal(signal.SIGTERM, pause)
-    evaluator = LeafEvaluator(model, device, args.bf16,
-                              min(args.games, args.pool_slots) if args.pool_slots else args.games,
-                              compile=args.compile)
+    # Async actor owns independent model storage and stays frozen through
+    # the wave. Copy weights in-place only after all requests/updates join.
+    actor = deepcopy(model).eval().requires_grad_(False) if args.async_learner else model
+    def make_evaluator(network):
+        capacity = min(args.games, args.pool_slots) if args.pool_slots else args.games
+        if args.pool_slots and args.double_buffer:
+            return PipelineEvaluator(network, device, args.bf16, (capacity+1)//2,
+                                     compile=args.compile)
+        if args.pool_slots and args.compile:
+            return PipelineEvaluator(network, device, args.bf16, capacity,
+                                     compile=True, pools=1)
+        return LeafEvaluator(network, device, args.bf16, capacity, compile=args.compile)
+    evaluator = make_evaluator(actor)
+    teacher_evaluator = make_evaluator(teacher) if teacher is not None else None
+    loss_options = dict(value_weight=args.value_weight, value_smoothing=args.value_smoothing,
+                        ownership_weight=args.ownership_weight)
+    cumulative_seconds = checkpoint.get("cumulative_training_seconds", 0.) if checkpoint else 0.
+    cumulative_games = checkpoint.get("cumulative_completed_games", budget.completed) if checkpoint else 0.
     print(json.dumps(dict(parameters=sum(p.numel() for p in model.parameters()),
                           replay_bytes=replay.nbytes, device=str(device),
                           arch_version=config.arch_version, pool_slots=args.pool_slots, compile=args.compile,
+                          double_buffer=args.double_buffer, async_learner=args.async_learner,
                           resumed_iteration=first_iteration, target_iteration=target_iteration,
                           replay_restored=bool(restored), replay_size=replay.size,
                           warmup_completed=budget.completed)), flush=True)
@@ -261,31 +283,65 @@ def main():
         start = perf_counter()
         teaching = teacher is not None
         wave_games = min(args.games, teacher_spec["games"]-teacher_done) if teaching else args.games
-        stats = selfplay(teacher if teaching else model, replay, rng, device, games=wave_games, players=args.players,
-                         fast=teacher_spec["fast"] if teaching else args.fast,
-                         full=teacher_spec["full"] if teaching else args.full, full_prob=args.full_prob,
-                         mode=args.search_mode, limit=args.limit, bf16=args.bf16,
-                         config=replace(search_config, crn=True) if teaching else search_config,
-                         double_buffer=args.double_buffer, pool_slots=args.pool_slots,
-                         evaluator=None if teaching else evaluator)
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        with (AsyncLearner(model, optimizer, scheduler, ema, replay, rng, device,
+                           budget, args.batch_size, args.bf16, **loss_options)
+              if args.async_learner else nullcontext()) as learner:
+            stats = selfplay(teacher if teaching else actor, replay, rng, device, games=wave_games, players=args.players,
+                             fast=teacher_spec["fast"] if teaching else args.fast,
+                             full=teacher_spec["full"] if teaching else args.full, full_prob=args.full_prob,
+                             mode=args.search_mode, limit=args.limit, bf16=args.bf16,
+                             config=replace(search_config, crn=True) if teaching else search_config,
+                             double_buffer=args.double_buffer, pool_slots=args.pool_slots,
+                             evaluator=teacher_evaluator if teaching else evaluator,
+                             on_admit=learner.admit if learner else None)
+            elapsed = perf_counter() - start
+            fresh_ce = fresh_value_ce(actor, replay, stats["samples"],
+                                      np.random.default_rng([args.seed, iteration]), device, args.bf16)
+            updates = budget.updates(stats["completed"], stats["samples"], args.batch_size)
+            update_start = perf_counter()
+            metrics = []
+            if learner:
+                metrics = learner.finish()
+                assert learner.issued == updates == len(metrics)
+                optimizer_seconds = learner.seconds
+                learner_wait_seconds = learner.wait_seconds
+            else:
+                for _ in range(updates):
+                    metrics.append(train_step(model, optimizer, replay, rng, device,
+                                              args.batch_size, args.bf16, **loss_options))
+                    if ema is not None:
+                        ema.update()
+                    scheduler.step()
+                optimizer_seconds = perf_counter() - update_start
+                learner_wait_seconds = 0.
+            optimizer_tail_seconds = perf_counter() - update_start
+        if args.async_learner:
+            # Same tensor addresses: captured actor graphs read new parameters.
+            actor.load_state_dict(model.state_dict(), strict=True)
+            if device.type == "cuda":
+                torch.cuda.current_stream(device).synchronize()
         if teaching:
             teacher_done += wave_games
             if teacher_done >= teacher_spec["games"]:
-                teacher = None
-        elapsed = perf_counter() - start
-        fresh_ce = fresh_value_ce(model, replay, stats["samples"],
-                                  np.random.default_rng([args.seed, iteration]), device, args.bf16)
-        updates = budget.updates(stats["completed"], stats["samples"], args.batch_size)
-        update_start = perf_counter()
-        metrics = []
-        for _ in range(updates):
-            metrics.append(train_step(model, optimizer, replay, rng, device,
-                                      args.batch_size, args.bf16, value_weight=args.value_weight,
-                                      value_smoothing=args.value_smoothing, ownership_weight=args.ownership_weight))
-            if ema is not None:
-                ema.update()
-            scheduler.step()
-        optimizer_seconds = perf_counter() - update_start
+                teacher = teacher_evaluator = None
+        training_seconds = perf_counter()-start
+        cumulative_seconds += training_seconds
+        cumulative_games += stats["completed"]
+        stats.update(training_seconds=training_seconds,
+                     training_games_per_minute=60*stats["completed"]/training_seconds,
+                     positions_per_second=stats["decisions"]/training_seconds,
+                     simulations_per_second=stats["simulations"]/training_seconds if "simulations" in stats else None,
+                     nn_rows_per_second=stats["eval_rows"]/elapsed,
+                     padding_fraction=stats["padded_rows"]/max(1,stats["eval_rows"]+stats["padded_rows"]),
+                     optimizer_tail_seconds=optimizer_tail_seconds,
+                     learner_wait_seconds=learner_wait_seconds,
+                     cumulative_completed_games=cumulative_games,
+                     cumulative_training_seconds=cumulative_seconds)
+        if device.type == "cuda":
+            stats.update(cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated(device),
+                         cuda_peak_reserved_bytes=torch.cuda.max_memory_reserved(device))
         total_updates += updates
         mean = {key: sum(m[key] for m in metrics) / len(metrics)
                 for key in metrics[0]} if metrics else None
@@ -322,6 +378,9 @@ def main():
                         iteration=iteration, rng=rng.bit_generator.state,
                         torch_rng=torch.get_rng_state(), scheduler=scheduler.state_dict(),
                         schedule_config=schedule_config, total_updates=total_updates,
+                        cumulative_training_seconds=cumulative_seconds,
+                        cumulative_completed_games=cumulative_games,
+                        async_learner=args.async_learner,
                         cuda_rng=torch.cuda.get_rng_state(device) if device.type == 'cuda' else None,
                         replay_budget=asdict(budget), ema_model=ema.state_dict() if ema is not None else None,
                         ema_decay=decay, teacher_spec=teacher_spec, teacher_done=teacher_done,
