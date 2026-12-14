@@ -32,9 +32,10 @@ def fresh_value_ce(model, replay, new_samples, rng, device, bf16=False, count=25
 
 def train_step(model, optimizer, replay, rng, device, batch_size, bf16=False,
                aux_weight=0.075, value_weight=0.5, value_smoothing=0.02,
-               ownership_weight=0.075):
+               ownership_weight=0.075, *, rows=None):
     model.train()
-    rows = replay.sample(batch_size, rng)
+    if rows is None:
+        rows = replay.sample(batch_size, rng)
 
     def tensor(name):
         return torch.from_numpy(rows[name].copy()).to(device)

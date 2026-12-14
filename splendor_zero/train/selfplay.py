@@ -7,7 +7,8 @@ import numpy as np
 
 from splendor_zero import _engine
 from splendor_zero.engine import GameBatch
-from splendor_zero.search import SearchConfig, LeafEvaluator, evaluate_search, evaluate_double_buffer
+from splendor_zero.search import SearchConfig, LeafEvaluator, PipelineEvaluator, evaluate_search, evaluate_double_buffer
+from splendor_zero.train.pipeline import collect
 
 
 def turn_number(row):
@@ -20,13 +21,19 @@ def seeds(rng, n):
 
 def selfplay(model, replay, rng, device, *, games=256, players=2, fast=16, full=128,
              full_prob=0.25, mode="gumbel", limit=200, bf16=False, config=SearchConfig(),
-             double_buffer=False, pool_slots=0, evaluator=None):
+             double_buffer=False, pool_slots=0, evaluator=None, on_admit=None):
     if evaluator is None:
-        evaluator = LeafEvaluator(model, device, bf16, min(games, pool_slots) if pool_slots else games)
+        if pool_slots and double_buffer:
+            evaluator = PipelineEvaluator(model, device, bf16, (min(games, pool_slots)+1)//2)
+        else:
+            evaluator = LeafEvaluator(model, device, bf16, min(games, pool_slots) if pool_slots else games)
+    if on_admit is not None and not pool_slots:
+        raise ValueError('streaming admission requires continuous pools')
+    profile = getattr(evaluator, 'profile', {}).copy()
     before = (evaluator.eval_rows, evaluator.requests, evaluator.padded_rows)
     if pool_slots:
-        result = _pool(model, replay, rng, games, players, fast, full, full_prob,
-                       mode, limit, config, pool_slots, evaluator)
+        result = collect(model, replay, seeds(rng, games), players, fast, full, full_prob,
+                         mode, limit, config, pool_slots, evaluator, double_buffer, on_admit)
     else:
         with ThreadPoolExecutor(max_workers=1) if double_buffer else nullcontext() as executor:
             result = _selfplay(model, replay, rng, device, games, players, fast, full,
@@ -35,42 +42,8 @@ def selfplay(model, replay, rng, device, *, games=256, players=2, fast=16, full=
         (evaluator.eval_rows, evaluator.requests, evaluator.padded_rows), before))
     result.update(started=games, eval_rows=rows, eval_requests=requests, padded_rows=padded,
                   mean_leaf_batch=rows / requests if requests else None)
+    result.update({k: v-profile.get(k,0.) for k,v in getattr(evaluator, 'profile', {}).items()})
     return result
-
-
-def _pool(model, replay, rng, games, players, fast, full, full_prob,
-          mode, limit, config, slots, evaluator):
-    model.eval()
-    pool = _engine.SelfPlayPool(players, seeds(rng, games), slots, (fast, full, full_prob),
-                               limit, mode, (config.c_visit, config.c_scale, config.q_norm,
-                                             config.max_considered_fast, config.max_considered_full,
-                                             config.gumbel_scale), config.crn, replay.ownership)
-    completed = truncated = samples = full_samples = decisions = turns = 0
-    entropy_sum = kl_sum = 0.0
-    while True:
-        request = pool.request()
-        for _, final_turn, n, n_full, entropy, kl, packed in pool.drain():
-            decisions += n
-            if packed is None:
-                truncated += 1
-            else:
-                completed += 1
-                turns += final_turn
-                samples += replay.append_packed(packed)
-                full_samples += n_full
-                entropy_sum += entropy
-                kl_sum += kl
-        if not request[0]:
-            break
-        pool.accept(*evaluator(request))
-    assert completed + truncated == games
-    return dict(completed=completed, truncated=truncated, samples=samples,
-                full_samples=full_samples, decisions=decisions,
-                mean_player_turns=turns / (completed * players) if completed else None,
-                policy_entropy=entropy_sum / full_samples if full_samples else None,
-                kl_target_prior=kl_sum / full_samples if full_samples else None)
-
-
 
 def _selfplay(model, replay, rng, device, games, players, fast, full,
               full_prob, mode, limit, bf16, config, executor, evaluator):

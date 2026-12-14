@@ -6,6 +6,7 @@ import subprocess
 import sys
 
 import numpy as np
+import pytest
 import torch
 
 from splendor_zero import _engine
@@ -76,12 +77,13 @@ def test_snapshot_rollback_and_rebuild(tmp_path):
     assert not PersistentReplay(4,tmp_path,state).restored
 
 
-def test_same_command_pause_resume(tmp_path):
+@pytest.mark.parametrize('pipeline', [False, True])
+def test_same_command_pause_resume(tmp_path, pipeline):
     script = Path(__file__).resolve().parents[1] / "scripts" / "train.py"
     env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", RAYON_NUM_THREADS="2")
     def command(out):
         return [sys.executable,str(script),"--smoke","--auto-resume",
-                "--target-iterations","3","--output",str(out)]
+                "--target-iterations","3","--output",str(out)] + (["--double-buffer","--async-learner"] if pipeline else [])
     interrupted = tmp_path/"paused"
     proc = subprocess.Popen(command(interrupted),stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT,text=True,env=env)
