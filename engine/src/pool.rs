@@ -253,9 +253,9 @@ impl Game {
                 } else {
                     None
                 };
-                let dense = cfg.dense.then(|| {
-                    Box::new(Dense::new(false, kl, self.full.then_some(&self.search)))
-                });
+                let dense = cfg
+                    .dense
+                    .then(|| Box::new(Dense::new(false, kl, self.full.then_some(&self.search))));
                 (action, policy, dense)
             };
             self.trajectory.push(Move {

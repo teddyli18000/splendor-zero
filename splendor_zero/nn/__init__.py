@@ -273,7 +273,7 @@ class SetAttention(nn.Module):
         logits = logits.masked_fill(~mask.bool(), -1e9)
         if self.config.arch_version == 4:
             win_logits = winner_probabilities(self.winner(g),live,self.winner_membership)
-            value = win_logits.softmax(-1) @ self.winner_shares.float()
+            value = (win_logits.softmax(-1)[:,:,None] * self.winner_shares.float()[None]).sum(1)
             turn_logits, margin_logits = self.turn_head(g).float(), self.margin_head(g).float()
             turn_bins = torch.cat((torch.arange(33,device=obs.device,dtype=torch.float32),g.new_tensor([48.]).float()))
             turns = (turn_logits.softmax(-1)*turn_bins).sum(-1)

@@ -47,6 +47,8 @@ class MuonAdamW(torch.optim.AdamW):
             state = self.state[p]
             if "momentum_buffer" not in state:
                 state["momentum_buffer"] = torch.zeros_like(p,dtype=torch.float32)
+                state["step"] = torch.zeros(())
+            state["step"] += 1
             momentum = state["momentum_buffer"]
             momentum.lerp_(grad.float(),.05)
             direction = grad.float().lerp(momentum,.95)

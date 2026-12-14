@@ -80,11 +80,11 @@ def winner_probabilities(logits, live, membership):
     return logits.float().masked_fill(~valid,-1e9)
 
 
-def hl_target(values, bins, low, tail=False, sigma=.75):
+def hl_target(values, bins, low, sigma=.75):
     # CDF integration at bin edges, with both exterior tails absorbed.
     edges = torch.arange(bins-1,device=values.device,dtype=torch.float32)+low+.5
     cdf = .5*(1+torch.erf((edges[None]-values.float()[:,None])/(sigma*math.sqrt(2))))
-    return torch.diff(F.pad(cdf,(1,0),value=0),dim=-1) if bins==1 else torch.cat((cdf[:,:1],cdf[:,1:]-cdf[:,:-1],1-cdf[:,-1:]),-1)
+    return torch.cat((cdf[:,:1],cdf[:,1:]-cdf[:,:-1],1-cdf[:,-1:]),-1)
 
 
 class Domain(nn.Module):

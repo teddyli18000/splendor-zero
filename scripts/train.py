@@ -252,7 +252,7 @@ def main():
     if auto_latest:
         checkpoints.reconcile_latest(checkpoint)
     replay = (PersistentReplay(args.capacity, args.output, checkpoint if auto_latest else None, ownership=config.arch_version >= 3, dense=dense, surprise=args.surprise)
-              if args.auto_resume else Replay(args.capacity, args.replay_path, ownership=config.arch_version == 3))
+              if args.auto_resume else Replay(args.capacity, args.replay_path, ownership=config.arch_version >= 3, dense=dense, surprise=args.surprise))
     restored = args.auto_resume and replay.restored
     budget = ReplayBudget(args.replay_ratio, args.warmup_games)
     if restored:
