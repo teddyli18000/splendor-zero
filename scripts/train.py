@@ -18,6 +18,7 @@ from splendor_zero.search import SearchConfig, LeafEvaluator, PipelineEvaluator
 from splendor_zero.train.async_learner import AsyncLearner
 from splendor_zero.train import fresh_value_ce, train_step
 from splendor_zero.train.ema import EMA
+from splendor_zero.train.muon import MuonAdamW
 from splendor_zero.nn.onnx_runtime import load_checkpoint
 from splendor_zero.train.checkpoints import Checkpoints
 from splendor_zero.train.schedule import ReplayBudget, lr_scheduler, restore_scheduler
@@ -38,11 +39,20 @@ def main():
     parser.add_argument("--arena-endgame", action="store_true")
     parser.add_argument("--games", type=int, default=1024)
     parser.add_argument("--pool-slots", type=int, default=256, help="0 selects the synchronous reference path")
-    parser.add_argument("--arch-version", type=int, choices=(1, 2, 3), default=3)
+    parser.add_argument("--arch-version", type=int, choices=(1, 2, 3, 4), default=3)
     parser.add_argument("--d-model", type=int, default=192)
     parser.add_argument("--layers", type=int, default=4)
     parser.add_argument("--heads", type=int, default=6)
     parser.add_argument("--ownership-weight", type=float, default=0.075)
+    parser.add_argument("--activation", choices=("gelu","relu2"), default="gelu")
+    parser.add_argument("--optimizer", choices=("adamw","muon"), default="adamw")
+    parser.add_argument("--q-weight", type=float, default=.1)
+    parser.add_argument("--hl-weight", type=float, default=.03)
+    parser.add_argument("--short-weight", type=float, default=0.)
+    parser.add_argument("--opponent-weight", type=float, default=0.)
+    parser.add_argument("--cert-weight", type=float, default=.25)
+    parser.add_argument("--endgame-cert", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument("--surprise", action="store_true")
     parser.add_argument("--ema-decay", type=float, help="default .999 for v3, zero for legacy")
     parser.add_argument("--teacher-checkpoint", type=Path)
     parser.add_argument("--teacher-games", type=int, default=1024)
@@ -156,10 +166,21 @@ def main():
         parser.error("--bf16 requires CUDA")
     torch.manual_seed(args.seed)
     rng = np.random.default_rng(args.seed)
-    config = ModelConfig(args.d_model, args.layers, args.heads, args.arch_version)
+    config = ModelConfig(args.d_model, args.layers, args.heads, args.arch_version, args.activation)
     checkpoint = torch.load(args.resume, map_location="cpu", weights_only=False) if args.resume else None
     if checkpoint:
         config = ModelConfig.from_checkpoint(checkpoint["config"])
+    dense = config.arch_version == 4
+    endgame_cert = dense if args.endgame_cert is None else args.endgame_cert
+    if not args.eval_only and dense and not args.pool_slots:
+        parser.error('v4 requires native continuous pools')
+    if not dense and (args.surprise or args.optimizer == 'muon' or endgame_cert):
+        parser.error('dense experiments require v4')
+    if any(not np.isfinite(w) or w<0 for w in (args.q_weight,args.hl_weight,args.short_weight,args.opponent_weight,args.cert_weight)):
+        parser.error('invalid auxiliary loss weight')
+    optimizer_kind = checkpoint.get('optimizer_kind','adamw') if checkpoint else args.optimizer
+    if checkpoint and args.optimizer != 'adamw' and args.optimizer != optimizer_kind:
+        parser.error('optimizer type must match checkpoint')
     model = SetAttention(config).to(device)
     ema = None
     search_config = SearchConfig(args.c_visit, args.c_scale, args.q_norm,
@@ -180,7 +201,8 @@ def main():
                               opponent=args.arena_opponent, sims=args.arena_sims)), flush=True)
         return
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    optimizer = (MuonAdamW(model,args.lr,args.weight_decay) if optimizer_kind == 'muon' else
+                 torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay))
     schedule_config = dict(warmup_steps=args.lr_warmup_steps, cosine_steps=args.lr_cosine_steps,
                            min_lr_ratio=args.min_lr_ratio)
     if checkpoint and checkpoint.get("schedule_config") is not None:
@@ -205,7 +227,7 @@ def main():
         if device.type == "cuda" and checkpoint.get("cuda_rng") is not None:
             torch.cuda.set_rng_state(checkpoint["cuda_rng"], device)
         first_iteration = checkpoint["iteration"]
-    decay = args.ema_decay if args.ema_decay is not None else (0.999 if config.arch_version == 3 else 0.)
+    decay = args.ema_decay if args.ema_decay is not None else (0.999 if config.arch_version >= 3 else 0.)
     if checkpoint and "ema_decay" in checkpoint and args.ema_decay is None:
         decay = checkpoint["ema_decay"]
     if decay:
@@ -213,7 +235,7 @@ def main():
     teacher_done = checkpoint.get("teacher_done", 0) if checkpoint else 0
     teacher_spec = checkpoint.get("teacher_spec") if checkpoint else None
     if args.teacher_checkpoint and not checkpoint:
-        if config.arch_version != 3:
+        if config.arch_version not in (3,4):
             parser.error("teacher warm start is only for new v3 training")
         teacher_spec = dict(path=str(args.teacher_checkpoint.resolve()), games=args.teacher_games,
                             fast=args.teacher_fast, full=args.teacher_full)
@@ -221,7 +243,7 @@ def main():
         parser.error("cannot introduce teacher warm start into an existing run")
     if teacher_spec and teacher_done < teacher_spec["games"]:
         teacher = load_checkpoint(teacher_spec["path"], device)
-        if teacher.config.arch_version not in (1, 2, 3):
+        if teacher.config.arch_version not in (1, 2, 3, 4):
             parser.error("unsupported teacher architecture")
     else:
         teacher = None
@@ -229,7 +251,7 @@ def main():
     checkpoints = Checkpoints(args.output, args.keep_last)
     if auto_latest:
         checkpoints.reconcile_latest(checkpoint)
-    replay = (PersistentReplay(args.capacity, args.output, checkpoint if auto_latest else None, ownership=config.arch_version == 3)
+    replay = (PersistentReplay(args.capacity, args.output, checkpoint if auto_latest else None, ownership=config.arch_version >= 3, dense=dense, surprise=args.surprise)
               if args.auto_resume else Replay(args.capacity, args.replay_path, ownership=config.arch_version == 3))
     restored = args.auto_resume and replay.restored
     budget = ReplayBudget(args.replay_ratio, args.warmup_games)
@@ -264,13 +286,15 @@ def main():
     evaluator = make_evaluator(actor)
     teacher_evaluator = make_evaluator(teacher) if teacher is not None else None
     loss_options = dict(value_weight=args.value_weight, value_smoothing=args.value_smoothing,
-                        ownership_weight=args.ownership_weight)
+                        ownership_weight=args.ownership_weight, q_weight=args.q_weight, hl_weight=args.hl_weight,
+                        short_weight=args.short_weight, opponent_weight=args.opponent_weight, cert_weight=args.cert_weight)
     cumulative_seconds = checkpoint.get("cumulative_training_seconds", 0.) if checkpoint else 0.
     cumulative_games = checkpoint.get("cumulative_completed_games", budget.completed) if checkpoint else 0.
     print(json.dumps(dict(parameters=sum(p.numel() for p in model.parameters()),
                           replay_bytes=replay.nbytes, device=str(device),
                           arch_version=config.arch_version, pool_slots=args.pool_slots, compile=args.compile,
                           double_buffer=args.double_buffer, async_learner=args.async_learner,
+                          optimizer=optimizer_kind, endgame_cert=endgame_cert, surprise=args.surprise,
                           resumed_iteration=first_iteration, target_iteration=target_iteration,
                           replay_restored=bool(restored), replay_size=replay.size,
                           warmup_completed=budget.completed)), flush=True)
@@ -292,7 +316,7 @@ def main():
                              config=replace(search_config, crn=True) if teaching else search_config,
                              double_buffer=args.double_buffer, pool_slots=args.pool_slots,
                              evaluator=teacher_evaluator if teaching else evaluator,
-                             on_admit=learner.admit if learner else None)
+                             on_admit=learner.admit if learner else None, endgame_cert=endgame_cert)
             elapsed = perf_counter() - start
             fresh_ce = fresh_value_ce(actor, replay, stats["samples"],
                                       np.random.default_rng([args.seed, iteration]), device, args.bf16)
@@ -377,7 +401,7 @@ def main():
                         schedule_config=schedule_config, total_updates=total_updates,
                         cumulative_training_seconds=cumulative_seconds,
                         cumulative_completed_games=cumulative_games,
-                        async_learner=args.async_learner,
+                        async_learner=args.async_learner, optimizer_kind=optimizer_kind,
                         cuda_rng=torch.cuda.get_rng_state(device) if device.type == 'cuda' else None,
                         replay_budget=asdict(budget), ema_model=ema.state_dict() if ema is not None else None,
                         ema_decay=decay, teacher_spec=teacher_spec, teacher_done=teacher_done,
