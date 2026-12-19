@@ -52,7 +52,7 @@ def main():
             evaluator = PipelineEvaluator(model,device,args.bf16,per_pool,args.compile,pools=count)
             # Same seeds and same physical per-pool batch in each comparison.
             # Small ring sufficient for frozen collection; no learner reads.
-            replay = Replay(4096,ownership=model.config.arch_version==3)
+            replay = Replay(4096,ownership=model.config.arch_version>=3,dense=model.config.arch_version==4)
             for wave in range(args.waves+1):
                 if device.type=="cuda":
                     torch.cuda.reset_peak_memory_stats(device)

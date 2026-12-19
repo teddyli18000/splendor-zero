@@ -77,13 +77,13 @@ def test_snapshot_rollback_and_rebuild(tmp_path):
     assert not PersistentReplay(4,tmp_path,state).restored
 
 
-@pytest.mark.parametrize('pipeline', [False, True])
+@pytest.mark.parametrize('pipeline', [False, True, 'v4'])
 def test_same_command_pause_resume(tmp_path, pipeline):
     script = Path(__file__).resolve().parents[1] / "scripts" / "train.py"
     env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", RAYON_NUM_THREADS="2")
     def command(out):
         return [sys.executable,str(script),"--smoke","--auto-resume",
-                "--target-iterations","3","--output",str(out)] + (["--double-buffer","--async-learner"] if pipeline else [])
+                "--target-iterations","3","--output",str(out)] + (["--double-buffer","--async-learner"] if pipeline else []) + (["--arch-version","4","--surprise","--optimizer","muon","--short-weight",".1","--opponent-weight",".05"] if pipeline=="v4" else [])
     interrupted = tmp_path/"paused"
     proc = subprocess.Popen(command(interrupted),stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT,text=True,env=env)
@@ -116,7 +116,7 @@ def test_same_command_pause_resume(tmp_path, pipeline):
         assert a[key] == b[key], key
     torch.testing.assert_close(a["model"],b["model"],rtol=0,atol=0)
     torch.testing.assert_close(a["ema_model"],b["ema_model"],rtol=0,atol=0)
-    assert a["replay_schema"] == "m6b-replay-983-v2"
+    assert a["replay_schema"] == ("m7-v4" if pipeline=="v4" else "m6b-replay-983-v2")
     torch.testing.assert_close(a["optimizer"],b["optimizer"],rtol=0,atol=0)
     torch.testing.assert_close(a["torch_rng"],b["torch_rng"],rtol=0,atol=0)
     assert (interrupted/a["replay_file"]).read_bytes() == (reference/b["replay_file"]).read_bytes()
