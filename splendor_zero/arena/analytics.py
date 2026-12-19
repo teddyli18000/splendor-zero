@@ -103,6 +103,7 @@ def enrich(report):
     report["mean_player_turns_a_wins"] = average([g["turns"]/2 for g in finished if a_score(g)==1])
     report["mean_player_turns_b_wins"] = average([g["turns"]/2 for g in finished if a_score(g)==0])
     report["mean_scores"],report["tie_break_wins"],report["latency"],report["action_profile"] = {},{},{},{}
+    report["dag_telemetry"] = {}
     for name in ("A","B"):
         def seat(g):
             return g["a_seat"] if name=="A" else 1-g["a_seat"]
@@ -112,5 +113,12 @@ def enrich(report):
         report["latency"][name] = {kind:distribution([x for g in games for x in g[field][seat(g)]])
             for kind,field in (("microstep","microstep_seconds"),("turn","completed_turn_seconds"))}
         report["action_profile"][name] = {k:average([g["profile"][seat(g)][k] for g in finished]) for k in PROFILE}
+        dag_entries = [g["dag_stats"][seat(g)] for g in games if g.get("dag_stats") and g["dag_stats"][seat(g)] is not None]
+        if dag_entries:
+            hits = sum(e["hits"] for e in dag_entries)
+            lookups = sum(e["lookups"] for e in dag_entries)
+            report["dag_telemetry"][name] = dict(hits=hits, lookups=lookups, hit_rate=hits / max(1, lookups))
+        else:
+            report["dag_telemetry"][name] = None
     report["mean_score_diff"] = average([g["scores"][g["a_seat"]]-g["scores"][1-g["a_seat"]] for g in finished])
     return report

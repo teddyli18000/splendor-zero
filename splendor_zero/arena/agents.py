@@ -36,12 +36,18 @@ class Neural:
     cache_size: int = 16384
 
     def __post_init__(self):
+        if self.mode not in ("gumbel", "puct", "bifv"):
+            raise ValueError(f"unknown search mode: {self.mode}")
         if self.wave_batch_size < 1:
             raise ValueError("wave batch size must be positive")
         self._evaluator = None
         self._cache = ObservationCache(self._evaluate_arrays, self.cache_size)
+        self.dag_hits = 0
+        self.dag_lookups = 0
 
     def start_game(self, seed=None):
+        self.dag_hits = 0
+        self.dag_lookups = 0
         self._cache.clear_cache()
 
     def _evaluate_arrays(self, obs, mask):
@@ -63,13 +69,16 @@ class Neural:
             if proven is not None:
                 return proven
         seed = int(rng.integers(0, 2**64, dtype=np.uint64))
-        options = self.config.native([self.config.max_considered_full])
+        options = self.config.native(self.config.candidates_for(self.mode))
         if self.mode == "gumbel":
             search = _engine.observation_wave_search(decision.obs.tobytes(), self.sims, seed,
                                                     self.config.crn, options, self.wave_batch_size)
         else:
             search = decision.search(self.sims, seed, self.mode, options, self.config.crn)
         actions, _ = evaluate_search(search, self.model, self.device, self.bf16, evaluator=self._evaluate_request)
+        hits, lookups = search.dag_stats()
+        self.dag_hits += hits
+        self.dag_lookups += lookups
         return int(actions[0])
 
 
@@ -119,6 +128,12 @@ def play(a, b, seed, agent_seeds, limit=400, *, game_index=0, telemetry=False):
                           turns=turns, seconds=seconds, turn_counts=turn_counts)
             if telemetry:
                 result.update(trace.finish(row))
+                result["dag_stats"] = [
+                    dict(hits=agent.dag_hits, lookups=agent.dag_lookups,
+                         hit_rate=agent.dag_hits / max(1, agent.dag_lookups))
+                    if hasattr(agent, "dag_hits") and hasattr(agent, "dag_lookups") else None
+                    for agent in agents
+                ]
             for agent in agents:
                 if hasattr(agent, 'game_end'):
                     agent.game_end(result)
@@ -242,8 +257,11 @@ def paired_agents_batched(a, b, seeds, limit=400, bootstrap=2000, rng_seed=0):
                 agent_seeds = [int(rngs[i][int(obs[i, 1])].integers(0, 2**64, dtype=np.uint64)) for i in indices]
                 search = batch._native.search(
                     indices, [agent.sims] * len(indices), agent_seeds, agent.mode,
-                    agent.config.native([agent.config.max_considered_full] * len(indices)), agent.config.crn)
+                    agent.config.native(agent.config.candidates_for(agent.mode, len(indices))), agent.config.crn)
                 choices, _ = evaluate_search(search, agent.model, agent.device, agent.bf16)
+                hits, lookups = search.dag_stats()
+                agent.dag_hits += hits
+                agent.dag_lookups += lookups
                 elapsed = perf_counter() - start
                 for i, action in zip(indices, choices):
                     actions[i] = int(action)

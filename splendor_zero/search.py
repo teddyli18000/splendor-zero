@@ -19,10 +19,24 @@ class SearchConfig:
     max_considered_full: int = 16
     gumbel_scale: float = 1.0
     crn: bool = False
+    candidate_cap: int | None = None
+
+    def __post_init__(self):
+        if self.candidate_cap is not None and self.candidate_cap < 1:
+            raise ValueError("candidate_cap must be positive")
 
     def native(self, candidates):
         return (self.c_visit, self.c_scale, self.q_norm,
                 list(candidates), self.gumbel_scale)
+
+    def candidates_for(self, mode, count=1):
+        if self.candidate_cap is not None:
+            cap = self.candidate_cap
+        elif mode == "gumbel":
+            cap = self.max_considered_full
+        else:
+            cap = ACTION_COUNT
+        return [cap] * count
 
 
 def autocast(device, bf16):

@@ -20,13 +20,16 @@ class SplendorAgent(ObservationCache):
     def __init__(self, evaluate, *, seconds=5.0, safety=0.05, trees=8,
                  sims_per_tree=2048, seed=42, clock=perf_counter, crn=False,
                  endgame=True, cache_size=16384, early_stop=True, c_scale=0.5, q_norm='none',
-                 search='puct', wave_batch_size=16, gumbel_scale=0.0):
+                 search='puct', wave_batch_size=16, gumbel_scale=0.0, candidate_cap=None):
         if not 0 < seconds <= 3600 or not 0 <= safety < seconds or trees < 1 or sims_per_tree < 1 or cache_size < 0:
             raise ValueError("invalid inference budget")
         super().__init__(evaluate, cache_size)
-        if search not in ('puct', 'gumbel') or wave_batch_size < 1 or not np.isfinite(gumbel_scale) or gumbel_scale < 0:
+        if search not in ('puct', 'gumbel', 'bifv') or wave_batch_size < 1 or not np.isfinite(gumbel_scale) or gumbel_scale < 0:
             raise ValueError('invalid search mode or wave configuration')
+        if candidate_cap is not None and candidate_cap < 1:
+            raise ValueError('invalid candidate cap')
         self.search_mode, self.wave_batch_size = search, wave_batch_size
+        self.candidate_cap = candidate_cap
         self.seconds, self.safety = seconds, safety
         self.trees, self.sims_per_tree = trees, sims_per_tree
         self.rng = np.random.default_rng(seed)
@@ -34,7 +37,8 @@ class SplendorAgent(ObservationCache):
         self.crn, self.endgame, self.early_stop = crn, endgame, early_stop
         if not np.isfinite(c_scale) or c_scale < 0 or q_norm not in ('none', 'minmax'):
             raise ValueError('invalid search tuning')
-        self.search_options = (50.0, c_scale, q_norm, [16] * (trees if search == 'puct' else 1), gumbel_scale)
+        cap = candidate_cap if candidate_cap is not None else (16 if search == 'gumbel' else ACTION_COUNT)
+        self.search_options = (50.0, c_scale, q_norm, [cap] * (1 if search == 'gumbel' else trees), gumbel_scale)
         if search == 'gumbel' and trees * sims_per_tree > 2**32-1:
             raise ValueError('Gumbel simulation cap exceeds u32')
         self.batch_seconds = 0.0
@@ -70,6 +74,8 @@ class SplendorAgent(ObservationCache):
         self.turn = None
         self.deadline = None
         self.last = None
+        self.dag_hits = 0
+        self.dag_lookups = 0
         self.clear_cache()
 
     def warmup(self, obs, mask):
@@ -77,7 +83,11 @@ class SplendorAgent(ObservationCache):
         row = np.frombuffer(bytes(obs), dtype=np.uint8).reshape(1, OBS_SIZE)
         legal = np.frombuffer(bytes(mask), dtype=np.uint8).reshape(1, ACTION_COUNT)
         start = self.clock()
-        width = self.trees if self.search_mode == 'puct' else min(self.wave_batch_size, 16)
+        if self.search_mode == 'gumbel':
+            cap = self.candidate_cap if self.candidate_cap is not None else 16
+            width = min(self.wave_batch_size, cap)
+        else:
+            width = self.trees
         self.evaluate(np.repeat(row, width, 0), np.repeat(legal, width, 0))
         self.batch_seconds = self.clock() - start
 
@@ -102,6 +112,7 @@ class SplendorAgent(ObservationCache):
         seed = int(self.rng.integers(0, 2**64, dtype=np.uint64))
         action = int(legal[0]) if len(legal) == 1 else int(_engine.observation_baseline(row, seed))
         simulations = batches = 0
+        dag_hits = dag_lookups = 0
         reason = 'fallback' if len(legal) > 1 else 'single_legal'
         proven = (_engine.observation_endgame(row) if self.endgame and len(legal) > 1
                   and self.clock() < stop else None)
@@ -113,7 +124,8 @@ class SplendorAgent(ObservationCache):
                                                         self.crn, self.search_options, self.wave_batch_size)
             else:
                 seeds = [int(x) for x in self.rng.integers(0, 2**64, self.trees, dtype=np.uint64)]
-                search = _engine.observation_search(row, [self.sims_per_tree] * self.trees, seeds, self.crn, self.search_options)
+                search = _engine.observation_search(row, [self.sims_per_tree] * self.trees, seeds,
+                                                    self.crn, self.search_options, self.search_mode)
             reason = 'search'
             while self.clock() + self.batch_seconds < stop:
                 tick = self.clock()
@@ -135,6 +147,9 @@ class SplendorAgent(ObservationCache):
             partial = search.partial_choice()
             if partial is not None:
                 action, simulations = partial
+            dag_hits, dag_lookups = search.dag_stats()
+            self.dag_hits += dag_hits
+            self.dag_lookups += dag_lookups
         if not native_mask[action]:
             raise RuntimeError("search returned illegal action")
         end = self.clock()
@@ -142,5 +157,7 @@ class SplendorAgent(ObservationCache):
                          phase=phase, seconds=end-start, remaining=self.deadline-end,
                          overrun=end > self.deadline, reason=reason,
                          cache_hits=self.cache_hits, cache_misses=self.cache_misses,
-                         cache_hit_rate=self.cache_hits / max(1, self.cache_hits + self.cache_misses))
+                         cache_hit_rate=self.cache_hits / max(1, self.cache_hits + self.cache_misses),
+                         dag_hits=dag_hits, dag_lookups=dag_lookups,
+                         dag_hit_rate=dag_hits / max(1, dag_lookups))
         return action

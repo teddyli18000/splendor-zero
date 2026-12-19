@@ -177,17 +177,18 @@ impl GameBatch {
 }
 
 #[pyfunction]
-#[pyo3(signature = (row, budgets, seeds, crn=false, options=None))]
+#[pyo3(signature = (row, budgets, seeds, crn=false, options=None, mode="puct"))]
 fn observation_search(
     row: &[u8],
     budgets: Vec<u32>,
     seeds: Vec<u64>,
     crn: bool,
     options: Option<batch_search::SearchOptions>,
+    mode: &str,
 ) -> PyResult<batch_search::SearchBatch> {
     let obs = deployment::decode(row).map_err(PyValueError::new_err)?;
     let roots = vec![obs; seeds.len()];
-    batch_search::SearchBatch::new(roots, budgets, seeds, "puct", options, crn)
+    batch_search::SearchBatch::new(roots, budgets, seeds, mode, options, crn)
 }
 
 #[pyfunction]

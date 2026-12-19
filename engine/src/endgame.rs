@@ -1,5 +1,7 @@
-//! Conservative, observation-only certificates for a single remaining round.
+//! Conservative, observation-only certificates for up to three complete turns.
+use crate::actions::{gems_taken, DISCARDS, DISCARD_START};
 use std::cmp::Reverse;
+use std::time::{Duration, Instant};
 
 use crate::catalog::{CARDS, NOBLES};
 use crate::game::{payment, ActorObservation, Phase, EMPTY};
@@ -46,7 +48,7 @@ fn own_rank(o: &ActorObservation, action: u8) -> Rank {
 }
 
 fn opponent_bound(o: &ActorObservation, action: u8) -> Rank {
-    let other = &o.players[1];
+    let other = &o.players[1 - o.actor];
     let discount = other.bonuses();
     let points = u16::from(other.score());
     let count = other.bought.len();
@@ -75,10 +77,10 @@ fn opponent_bound(o: &ActorObservation, action: u8) -> Rank {
         for r in p.reserved.iter().flatten() {
             if let Some(id) = r.id {
                 known[id as usize] = true;
-                if seat == 1 {
+                if seat != o.actor {
                     candidates[id as usize] = true;
                 }
-            } else if seat == 1 {
+            } else if seat != o.actor {
                 unknown_tiers[(r.tier - 1) as usize] = true;
             }
         }
@@ -102,13 +104,131 @@ fn opponent_bound(o: &ActorObservation, action: u8) -> Rank {
     best
 }
 
+/// Last seat can set up, survive one reply and close the next round.
+/// Work only with guaranteed resources. No sampled cards enter the proof.
+fn setup_wins(o: &ActorObservation, action: u8) -> bool {
+    let mut next = o.clone();
+    let p = &mut next.players[1];
+    match (o.phase, action) {
+        (Phase::Main, 0..=14) => {
+            let id = o.buy_id(action).unwrap();
+            let pay = payment(id, &p.gems, &p.bonuses()).unwrap();
+            for (g, n) in p.gems.iter_mut().zip(pay) {
+                *g -= n;
+            }
+            p.bought.push(id);
+            if action < 12 {
+                next.board[action as usize] = EMPTY;
+            } else {
+                p.reserved[(action - 12) as usize] = None;
+            }
+        }
+        (Phase::Main, 15..=26) => {
+            let id = std::mem::replace(&mut next.board[(action - 15) as usize], EMPTY);
+            *p.reserved.iter_mut().find(|r| r.is_none()).unwrap() =
+                Some(crate::game::ReserveView {
+                    id: Some(id),
+                    tier: CARDS[id as usize].tier,
+                    hidden: false,
+                });
+            p.gems[5] += u8::from(o.bank[5] > 0);
+        }
+        (Phase::Main, 30..=59) => {
+            for (g, n) in p.gems.iter_mut().zip(gems_taken(action)) {
+                *g += n;
+            }
+        }
+        (Phase::Discard, _) => {
+            for (g, n) in p
+                .gems
+                .iter_mut()
+                .zip(DISCARDS[(action - DISCARD_START) as usize])
+            {
+                *g -= n;
+            }
+        }
+        _ => return false,
+    }
+    // Avoid any reliance on future discard or noble choices by our agent.
+    if crate::game::total(&p.gems) > 10 {
+        return false;
+    }
+    let bonuses = p.bonuses();
+    let mut claims = next
+        .nobles
+        .iter_mut()
+        .filter(|id| **id != EMPTY && crate::game::eligible(**id, &bonuses));
+    if let Some(id) = claims.next() {
+        if claims.next().is_some() {
+            return false;
+        }
+        p.nobles.push(std::mem::replace(id, EMPTY));
+    }
+    if p.score() >= 15 {
+        return false;
+    } // immediate certificates handled separately
+    next.phase = Phase::Main;
+    let rival = &o.players[0];
+    let discounts = rival.bonuses();
+    // Remove every noble the opponent could possibly claim in one move.
+    // This relaxes their choices, so it can only cost us certificates.
+    for id in &mut next.nobles {
+        if *id != EMPTY
+            && NOBLES[*id as usize]
+                .requirements
+                .iter()
+                .zip(discounts)
+                .map(|(&need, have)| need.saturating_sub(have))
+                .sum::<u8>()
+                <= 1
+        {
+            *id = EMPTY;
+        }
+    }
+    let worst = opponent_bound(o, action);
+    let mut threats = 0;
+    for a in 0..15 {
+        let Some(id) = next.buy_id(a) else {
+            continue;
+        };
+        if payment(id, &next.own().gems, &bonuses).is_none() {
+            continue;
+        }
+        let rank = own_rank(&next, a);
+        if rank.0 < 15 || rank <= worst {
+            continue;
+        }
+        // One reply can remove at most one board card. Our own reserves
+        // cannot be blocked. Pick a surviving finisher from public information.
+        if a >= 12
+            || (rival.reserved.iter().all(Option::is_some)
+                && payment(id, &rival.gems, &discounts).is_none())
+        {
+            return true;
+        }
+        threats += 1;
+        if threats >= 2 {
+            return true;
+        }
+    }
+    false
+}
+
 /// Some(action) proves a unique win against every compatible hidden world
 /// and opponent response; None is Unknown, not a claim of defeat.
 pub fn proven_win(o: &ActorObservation) -> Option<u8> {
-    if o.players.len() != 2 || o.phase == Phase::Done || (!o.final_round && o.own().score() < 7) {
+    solve_until(o, Instant::now() + Duration::from_millis(5))
+}
+
+fn solve_until(o: &ActorObservation, deadline: Instant) -> Option<u8> {
+    if o.players.len() != 2 || o.phase == Phase::Done || Instant::now() >= deadline {
         return None;
     }
-    for action in o.legal_actions() {
+    let actions = o.legal_actions();
+    for &action in &actions {
+        if Instant::now() >= deadline {
+            return None;
+        }
         let rank = own_rank(o, action);
         if !o.final_round && rank.0 < 15 {
             continue;
@@ -120,7 +240,17 @@ pub fn proven_win(o: &ActorObservation) -> Option<u8> {
             opponent_bound(o, action)
         };
         if rank > other {
-            return Some(action);
+            return (Instant::now() < deadline).then_some(action);
+        }
+    }
+    if o.actor == 1 && !o.final_round {
+        for action in actions {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            if setup_wins(o, action) {
+                return (Instant::now() < deadline).then_some(action);
+            }
         }
     }
     None
@@ -301,5 +431,61 @@ mod tests {
                 [EMPTY; 3],
             )],
         );
+    }
+
+    #[test]
+    fn reserve_race_is_forced_across_hidden_worlds() {
+        let mut o = fixture(1);
+        o.final_round = false;
+        o.players[0].gems = [0; 6];
+        o.players[1].gems = [0, 0, 0, 0, 4, 1];
+        o.bank[5] = 1;
+        assert_eq!(solve_until(&o, Instant::now()), None);
+        assert_eq!(proven_win(&o), Some(23));
+        let mut world = WorldState::tiny_world(&o, [vec![], vec![], vec![]], [EMPTY; 3]);
+        world.step(23).unwrap();
+        for reply in world.observation().legal_actions() {
+            let mut w = world.clone();
+            w.step(reply).unwrap();
+            let finish = proven_win(&w.observation()).unwrap();
+            w.step(finish).unwrap();
+            assert_eq!(w.outcome().unwrap()[1], 1.);
+        }
+        // An affordable five-point card in either location defeats the line.
+        o.players[0].gems = [0, 0, 0, 4, 1, 3];
+        o.deck_counts[2] = 1;
+        assert_eq!(proven_win(&o), None);
+        let mut refill = WorldState::tiny_world(&o, [vec![], vec![], vec![89]], [EMPTY; 3]);
+        o.deck_counts[2] = 0;
+        o.players[0].reserved[0] = Some(ReserveView {
+            id: None,
+            tier: 3,
+            hidden: true,
+        });
+        assert_eq!(proven_win(&o), None);
+        let mut hidden = WorldState::tiny_world(&o, [vec![], vec![], vec![]], [89, EMPTY, EMPTY]);
+        for (world, reply) in [(&mut refill, 8), (&mut hidden, 12)] {
+            world.step(23).unwrap();
+            world.step(reply).unwrap();
+            world.step(12).unwrap();
+            assert_eq!(world.outcome().unwrap()[1], 0.);
+        }
+    }
+
+    #[test]
+    fn a_single_public_threat_can_be_blocked() {
+        let mut o = fixture(1);
+        o.final_round = false;
+        o.players[0].gems = [0; 6];
+        o.players[1].gems = [0, 0, 0, 0, 2, 3];
+        o.bank[4] = 1;
+        assert_eq!(proven_win(&o), None);
+        o.board[8] = EMPTY;
+        o.players[1].reserved[0] = Some(ReserveView {
+            id: Some(71),
+            tier: 3,
+            hidden: false,
+        });
+        assert!(proven_win(&o).is_some());
     }
 }
