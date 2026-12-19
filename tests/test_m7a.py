@@ -1,13 +1,11 @@
 import numpy as np
 import torch
-from copy import deepcopy
 
-from splendor_zero import _engine
 from splendor_zero.engine import GameBatch
 from splendor_zero.nn import SetAttention,ModelConfig
 from splendor_zero.nn.v4 import winner_tables,winner_probabilities,hl_target
 from splendor_zero.train import train_step
-from splendor_zero.train.replay import Replay,DENSE_DTYPE,DENSE_POOL_DTYPE
+from splendor_zero.train.replay import DENSE_DTYPE,DENSE_POOL_DTYPE
 from splendor_zero.train.persistence import PersistentReplay
 from splendor_zero.train.selfplay import selfplay
 from splendor_zero.train.dense import SurpriseSampler,opponent_label
@@ -125,3 +123,87 @@ def test_v4_static_graph():
     with torch.no_grad():
         for a,b in zip(model(obs,mask),compiled(obs,mask)):
             torch.testing.assert_close(a,b)
+
+
+def test_opponent_chain_preserves_negative_conflict_in_2p():
+    model = SetAttention(ModelConfig(32, 1, 4, 4)).eval()
+    obs, _ = map(torch.tensor, GameBatch(2, [7]).observations())
+    # Give opponent (relative seat 1, absolute seat 1 when actor=0) exact gems
+    # to buy board card 0, which spends gems also needed by board card 1.
+    obs = obs.clone()
+    c0 = int(obs[0, 22])
+    # Set opponent gems to cost of c0 so c0 is affordable and buying c0 spends gems.
+    opp_base = 34 + 115 * (1 - int(obs[0, 1]))
+    obs[0, opp_base:opp_base + 5] = model.costs[c0].to(torch.uint8)
+    # Pick a second board card c1 that shares at least one required cost color with c0.
+    for cid in range(90):
+        if cid != c0 and (torch.minimum(model.costs[c0], model.costs[cid]).sum() >= 2):
+            obs[0, 23] = cid
+            break
+    from splendor_zero.nn import relative_players
+    blocks, live = relative_players(obs)
+    board_ids = obs[:, 22:34].long()
+    reserves = blocks[:, :, 103:112].reshape(1, 4, 3, 3)
+    ids, tier, hidden = reserves.unbind(-1)
+    visible = (ids != 255) & ((hidden == 0) | (model.seat_eye[0, :, None] == 1)) & live[:, :, None] & (tier != 0)
+    visible_ids = torch.where(visible, ids, 255).long()
+    ids_all = torch.cat((board_ids, visible_ids.reshape(1, 12)), 1)
+    noble_ids = obs[:, 17:22].long()
+    padding = torch.cat((
+        torch.zeros(1, 1, dtype=torch.bool),
+        board_ids == 255,
+        ((tier == 0) | ~live[:, :, None]).reshape(1, 12),
+        noble_ids == 255, ~live, torch.zeros(1, 5, dtype=torch.bool),
+    ), 1)
+    with torch.no_grad():
+        _, _, _, phi, _ = model.domain(
+            obs, blocks, live, ids_all, tier, noble_ids,
+            model.cards, model.costs, model.requirements, padding,
+        )
+    # Channel 7 is opponent chain embedded at (1..25, 1..25); entry (1, 2) is (c0 -> c1).
+    assert phi[0, 7, 1, 2].item() < 0
+
+
+def test_opponent_label_and_surprise_safety():
+    cur = np.full(494, 255, dtype=np.uint8)
+    fut = np.full(494, 255, dtype=np.uint8)
+    cur[0] = fut[0] = 2
+    cur[1], fut[1] = 0, 1
+    cur[22:34] = np.arange(10, 22, dtype=np.uint8)
+    fut[22:34] = np.arange(10, 22, dtype=np.uint8)
+    # Card 15 moved from slot 5 to slot 2 in future; buy/reserve maps back to slot 5.
+    fut[22 + 2] = 15
+    assert opponent_label(cur, fut, 2) == 5
+    assert opponent_label(cur, fut, 15 + 2) == 15 + 5
+    # Newly refilled card not on current board -> class 149 (unknown).
+    fut[22 + 0] = 88
+    assert opponent_label(cur, fut, 0) == 149
+    # Public vs blind opponent reserve.
+    base = 34 + 115 * 1 + 103
+    cur[base:base + 3] = [40, 2, 0]
+    cur[base + 3:base + 6] = [255, 3, 1]
+    fut[base:base + 3] = [40, 2, 0]
+    fut[base + 3:base + 6] = [77, 3, 1]
+    assert opponent_label(cur, fut, 12) == 12
+    assert opponent_label(cur, fut, 13) == 149
+    # Semantic take/pass action passes through; non-main >60 -> 149.
+    assert opponent_label(cur, fut, 35) == 35
+    assert opponent_label(cur, fut, 60) == 60
+    assert opponent_label(cur, fut, 61) == 149
+    # SurpriseSampler handles NaN root_kl and partial fill cleanly.
+    data = np.zeros(8, dtype=DENSE_DTYPE)
+    data["has_policy"][:3] = True
+    data["root_kl"][:3] = [np.nan, np.inf, 1.0]
+    sampler = SurpriseSampler(8, block=2)
+    sampler.update(data, 0, 3)
+    draws = sampler.sample(200, 3, np.random.default_rng(0))
+    assert ((draws >= 0) & (draws < 3)).all()
+
+
+def test_v4_relu2_activation():
+    model = SetAttention(ModelConfig(32, 1, 4, 4, "relu2")).eval()
+    obs, mask = map(torch.tensor, GameBatch(2, [7, 8]).observations())
+    compiled = torch.compile(model, backend="eager", fullgraph=True, dynamic=False)
+    with torch.no_grad():
+        for a, b in zip(model(obs, mask), compiled(obs, mask)):
+            torch.testing.assert_close(a, b)

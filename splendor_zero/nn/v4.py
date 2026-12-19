@@ -180,7 +180,7 @@ class Domain(nn.Module):
             embed(cost/7,1,34),embed(bonus,1,34),embed(own_short,1,34),
             embed((cost/7).transpose(1,2),34,1),embed(bonus.transpose(1,2),34,1),
             embed(own_short.transpose(1,2),34,1),
-            embed(chain[...,0],1,1),embed(chain[...,1:].amax(-1),1,1),
+            embed(chain[...,0],1,1),embed(chain[...,1:].masked_fill(~live[:,None,None,1:],-1e9).amax(-1),1,1),
             embed(gain[...,0]*access[:,:,0,None],1,25),
             embed((gain[...,1:]*access[:,:,None,1:]).amax(-1),1,25),
             embed(affordable.transpose(1,2).float(),30,1),

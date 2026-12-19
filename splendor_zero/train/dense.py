@@ -76,7 +76,7 @@ class SurpriseSampler:
         if not count:
             return
         ids = (start+np.arange(count))%len(self.weights)
-        kl = data["root_kl"][ids].astype(np.float64)
+        kl = np.nan_to_num(data["root_kl"][ids].astype(np.float64),nan=0.,posinf=2.,neginf=0.)
         full = data["has_policy"][ids]&~data["is_cert"][ids]
         # Fixed generation-time transform, positive and capped at two.
         self.weights[ids] = np.where(full,np.clip(.5+.5*kl,.5,2),1.)
@@ -91,12 +91,12 @@ class SurpriseSampler:
         use = rng.random(count)<.7
         if use.any():
             draws = rng.random(int(use.sum()))*self.cdf[-1]
-            blocks = np.searchsorted(self.cdf,draws,side="right")
+            blocks = np.minimum(np.searchsorted(self.cdf,draws,side="right"),len(self.cdf)-1)
             local = draws-np.where(blocks>0,self.cdf[np.maximum(blocks-1,0)],0.)
             chosen = np.empty(len(draws),np.int64)
             for b in np.unique(blocks):
                 pick = blocks==b
                 lo,hi = b*self.block,min((b+1)*self.block,len(self.weights))
-                chosen[pick] = lo+np.searchsorted(self.prefix[lo:hi],local[pick],side="right")
+                chosen[pick] = np.minimum(lo+np.searchsorted(self.prefix[lo:hi],local[pick],side="right"),min(hi,size)-1)
             ids[use] = chosen
         return ids

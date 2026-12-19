@@ -55,8 +55,8 @@ def train_step(model, optimizer, replay, rng, device, batch_size, bf16=False,
         flags = tensor("has_policy").float()
         if dense:
             flags = flags * torch.where(tensor("is_cert"), cert_weight, 1.)
-        policy_loss = (-(target * logits.log_softmax(-1)).sum(-1) * flags).sum() / flags.sum().clamp_min(1)
-        target_entropy = (-(target * target.clamp_min(1e-8).log()).sum(-1) * flags).sum() / flags.sum().clamp_min(1)
+        policy_loss = (-(target * logits.log_softmax(-1)).sum(-1) * flags).sum() / flags.sum().clamp_min(1e-8)
+        target_entropy = (-(target * target.clamp_min(1e-8).log()).sum(-1) * flags).sum() / flags.sum().clamp_min(1e-8)
         hard_value = tensor("value")
         hard_ce = value_ce(value.detach(), hard_value)
         q_loss = short_loss = opponent_loss = logits.new_zeros(())
