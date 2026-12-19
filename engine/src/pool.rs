@@ -27,6 +27,55 @@ struct Settings {
     full_m: usize,
     crn: bool,
     ownership: bool,
+    dense: bool,
+    endgame_cert: bool,
+}
+
+const Q_SLOTS: usize = 16;
+
+// Sparse supervision from actual visited root edges only.
+struct Dense {
+    cert: bool,
+    kl: f32,
+    actions: [u8; Q_SLOTS],
+    visits: [u32; Q_SLOTS],
+    values: [f32; Q_SLOTS],
+}
+
+impl Dense {
+    fn new(cert: bool, kl: f32, search: Option<&Search>) -> Self {
+        let mut result = Self {
+            cert,
+            kl,
+            actions: [255; Q_SLOTS],
+            visits: [0; Q_SLOTS],
+            values: [0.0; Q_SLOTS],
+        };
+        if let Some(search) = search {
+            let mut stats = search.root_stats().unwrap();
+            stats.retain(|&(_, n, _, _)| n > 0);
+            stats.sort_by_key(|&(a, n, _, _)| (std::cmp::Reverse(n), a));
+            for (i, (a, n, sum, _)) in stats.into_iter().take(Q_SLOTS).enumerate() {
+                result.actions[i] = a;
+                result.visits[i] = n;
+                result.values[i] = sum / n as f32;
+            }
+        }
+        result
+    }
+
+    fn write(&self, action: u8, bytes: &mut Vec<u8>) {
+        bytes.push(action);
+        bytes.push(u8::from(self.cert));
+        bytes.extend(self.kl.to_le_bytes());
+        bytes.extend(self.actions);
+        for n in self.visits {
+            bytes.extend(n.to_le_bytes());
+        }
+        for q in self.values {
+            bytes.extend(q.to_le_bytes());
+        }
+    }
 }
 
 struct Move {
@@ -34,6 +83,7 @@ struct Move {
     mask: [u8; ACTION_COUNT],
     policy: Option<Box<Policy>>,
     action: u8,
+    dense: Option<Box<Dense>>,
 }
 
 struct Game {
@@ -47,6 +97,8 @@ struct Game {
     full_samples: usize,
     entropy: f64,
     kl: f64,
+    cert: Option<u8>,
+    simulations: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -83,6 +135,10 @@ impl Game {
         let world = WorldState::new(cfg.players, rng.next_u64());
         let root = world.observation();
         let (search, full) = Self::make_search(&root, &mut rng, cfg);
+        let cert = cfg
+            .endgame_cert
+            .then(|| crate::endgame::proven_win(&root))
+            .flatten();
         Self {
             id,
             world,
@@ -94,6 +150,8 @@ impl Game {
             full_samples: 0,
             entropy: 0.0,
             kl: 0.0,
+            cert,
+            simulations: 0,
         }
     }
 
@@ -112,7 +170,8 @@ impl Game {
                             crate::ownership::LABELS
                         } else {
                             0
-                        }),
+                        }
+                        + if cfg.dense { 150 } else { 0 }),
             );
             for (index, step) in self.trajectory.drain(..).enumerate() {
                 let actor = step.obs[1] as usize;
@@ -145,6 +204,9 @@ impl Game {
                 if let Some(labels) = &ownership {
                     bytes.extend(labels[index]);
                 }
+                if let Some(dense) = step.dense {
+                    dense.write(step.action, &mut bytes);
+                }
             }
             bytes
         });
@@ -160,32 +222,48 @@ impl Game {
             entropy: if records.is_some() { self.entropy } else { 0.0 },
             kl: if records.is_some() { self.kl } else { 0.0 },
             records,
-            simulations: self.full_samples as u64 * u64::from(cfg.full)
-                + (decisions - self.full_samples) as u64 * u64::from(cfg.fast),
+            simulations: self.simulations,
         }
     }
 
     fn advance(&mut self, cfg: Settings) -> Progress {
         loop {
-            if let Some(leaf) = self.search.request() {
-                return Progress::Leaf(leaf);
-            }
-            // request() may finish entirely through terminal backups.
-            let (action, target) = self.search.result();
-            let policy = if self.full {
-                let (entropy, kl) = self.search.policy_metrics_for(&target);
-                self.entropy += f64::from(entropy);
-                self.kl += f64::from(kl);
-                self.full_samples += 1;
-                Some(Box::new(target))
+            let (action, policy, dense) = if let Some(action) = self.cert {
+                let mut target = [0.0; ACTION_COUNT];
+                target[action as usize] = 1.0;
+                (
+                    action,
+                    Some(Box::new(target)),
+                    Some(Box::new(Dense::new(true, 0.0, None))),
+                )
             } else {
-                None
+                if let Some(leaf) = self.search.request() {
+                    return Progress::Leaf(leaf);
+                }
+                let (action, target) = self.search.result();
+                self.simulations += u64::from(if self.full { cfg.full } else { cfg.fast });
+                let mut kl = 0.0;
+                let policy = if self.full {
+                    let (entropy, divergence) = self.search.policy_metrics_for(&target);
+                    kl = divergence;
+                    self.entropy += f64::from(entropy);
+                    self.kl += f64::from(kl);
+                    self.full_samples += 1;
+                    Some(Box::new(target))
+                } else {
+                    None
+                };
+                let dense = cfg
+                    .dense
+                    .then(|| Box::new(Dense::new(false, kl, self.full.then_some(&self.search))));
+                (action, policy, dense)
             };
             self.trajectory.push(Move {
                 obs: self.root.encode(),
                 mask: self.root.mask(),
                 policy,
                 action,
+                dense,
             });
             self.world.apply_legal(action);
             let outcome = self.world.outcome();
@@ -194,6 +272,10 @@ impl Game {
             }
             self.root = self.world.observation();
             (self.search, self.full) = Self::make_search(&self.root, &mut self.rng, cfg);
+            self.cert = cfg
+                .endgame_cert
+                .then(|| crate::endgame::proven_win(&self.root))
+                .flatten();
         }
     }
 }
@@ -287,7 +369,7 @@ impl SelfPlayPool {
 impl SelfPlayPool {
     #[new]
     #[allow(clippy::too_many_arguments)] // Preserve the Python constructor's existing arguments.
-    #[pyo3(signature = (players, seeds, slots, budgets, limit, mode, options, crn=false, ownership=false))]
+    #[pyo3(signature = (players, seeds, slots, budgets, limit, mode, options, crn=false, ownership=false, dense=false, endgame_cert=false))]
     fn new(
         players: usize,
         seeds: Vec<u64>,
@@ -298,6 +380,8 @@ impl SelfPlayPool {
         options: (f32, f32, String, usize, usize, f32),
         crn: bool,
         ownership: bool,
+        dense: bool,
+        endgame_cert: bool,
     ) -> PyResult<Self> {
         let (fast, full, full_prob) = budgets;
         let (c_visit, c_scale, q_norm, fast_m, full_m, gumbel_scale) = options;
@@ -313,6 +397,8 @@ impl SelfPlayPool {
             || full == 0
             || limit == 0
             || !(0.0..=1.0).contains(&full_prob)
+            || (dense && !ownership)
+            || (endgame_cert && !dense)
             || fast_m == 0
             || full_m == 0
             || !matches!(q_norm.as_str(), "none" | "minmax")
@@ -333,6 +419,8 @@ impl SelfPlayPool {
             full_m,
             crn,
             ownership,
+            dense,
+            endgame_cert,
             config: Config {
                 c_visit,
                 c_scale,
@@ -409,6 +497,8 @@ mod tests {
             full_m: 4,
             crn: true,
             ownership: true,
+            dense: false,
+            endgame_cert: false,
         };
         let mut pool = SelfPlayPool::build(cfg, vec![42, 43, 44, 45, 46], slots);
         let mut finished = Vec::new();

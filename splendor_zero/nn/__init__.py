@@ -8,6 +8,7 @@ from torch.nn import functional as F
 
 from splendor_zero.data import CARDS, NOBLES
 from splendor_zero.nn.relations import RelationLayer, Relations, GemPolicy, color_features
+from splendor_zero.nn.v4 import Domain, ECRA, RMSNorm, ActionHead, winner_tables, winner_probabilities, group_pool, TURN_BINS, MARGIN_BINS
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,7 @@ class ModelConfig:
     layers: int = 4
     heads: int = 6
     arch_version: int = 1
+    activation: str = 'gelu'
 
     @classmethod
     def from_checkpoint(cls, config):
@@ -88,8 +90,9 @@ class SetAttention(nn.Module):
         self.register_buffer("nobles", noble_table(), persistent=False)
         self.register_buffer("seat_eye", torch.eye(4), persistent=False)
         v2 = config.arch_version >= 2
-        v3 = config.arch_version == 3
-        if config.arch_version not in (1, 2, 3):
+        v3 = config.arch_version >= 3
+        v4 = config.arch_version == 4
+        if config.arch_version not in (1, 2, 3, 4) or config.activation not in ('gelu','relu2'):
             raise ValueError("unknown architecture version")
         if v2:
             costs = torch.zeros(256, 5, dtype=torch.long)
@@ -125,6 +128,20 @@ class SetAttention(nn.Module):
             self.gem_policy = GemPolicy(d)
             self.card_ownership = nn.Linear(d, 9)
             self.noble_ownership = nn.Linear(d, 5)
+        if v4:
+            self.encoder = nn.ModuleList(ECRA(d,config.heads,config.activation) for _ in range(config.layers))
+            self.final_norm = RMSNorm(d)
+            del self.relations, self.color_encoder
+            self.domain = Domain(d)
+            membership, shares = winner_tables()
+            self.register_buffer('winner_membership',membership,persistent=False)
+            self.register_buffer('winner_shares',shares,persistent=False)
+            self.winner = nn.Linear(d,15)
+            self.turn_head = nn.Linear(d,TURN_BINS)
+            self.margin_head = nn.Linear(d,MARGIN_BINS)
+            self.action_q = ActionHead(d)
+            self.short_value = nn.Linear(d,4)
+            self.opp_policy = ActionHead(d,opponent=True)
         self.buy = nn.Linear(d, 1)
         self.reserve = nn.Linear(d, 1)
         self.claim = nn.Linear(d, 1)
@@ -132,6 +149,8 @@ class SetAttention(nn.Module):
             self.global_policy = nn.Linear(d, 117)
         self.value = nn.Linear(2*d, 1)
         self.aux = nn.Linear(d, 2)
+        if v4:
+            del self.value, self.aux
         # Mild learnable initial preference for productive purchases/takes.
         # No heuristic override of search or targets.
         nn.init.constant_(self.buy.bias, 1.5)
@@ -140,7 +159,7 @@ class SetAttention(nn.Module):
             with torch.no_grad():
                 self.global_policy.bias[3:33] = 0.5
 
-    def forward(self, obs, mask, ownership=False):
+    def forward(self, obs, mask, ownership=False, dense=False):
         b = obs.shape[0]
         blocks, live = relative_players(obs)
         board_ids = obs[:, 22:34].long()
@@ -211,7 +230,17 @@ class SetAttention(nn.Module):
             ((tier == 0) | ~live[:, :, None]).reshape(b, 12),
             noble_ids == 255, ~live,
         ), 1)
-        if self.config.arch_version == 3:
+        if self.config.arch_version == 4:
+            padding = F.pad(padding,(0,5),value=False)
+            ids_all = torch.cat((board_ids,visible_ids.reshape(b,12)),1)
+            colors, extra, card_extra, phi, groups = self.domain(
+                obs,blocks,live,ids_all,tier,noble_ids,self.cards,self.costs,self.requirements,padding)
+            out = torch.cat((tokens[:,:1]+extra[:,None],tokens[:,1:25]+card_extra,tokens[:,25:],colors),1)
+            out = out+self.domain.pre(group_pool(out,groups).flatten(1))[:,None]
+            for layer in self.encoder:
+                out = layer(out,phi,groups,padding)
+            out = self.final_norm(out)
+        elif self.config.arch_version == 3:
             colors = self.color_encoder(color_features(obs, blocks, live, self.cards[board_ids]))
             tokens = torch.cat((tokens, colors), 1)
             padding = F.pad(padding, (0, 5), value=False)
@@ -235,13 +264,30 @@ class SetAttention(nn.Module):
         else:
             out = self.encoder(tokens, src_key_padding_mask=padding)
         g, board, own, noble, players = out[:, 0], out[:, 1:13], out[:, 13:16], out[:, 25:30], out[:, 30:34]
-        global_policy = self.gem_policy(out[:, 34:39], g) if self.config.arch_version == 3 else self.global_policy(g)
+        global_policy = self.gem_policy(out[:, 34:39], g) if self.config.arch_version >= 3 else self.global_policy(g)
         logits = torch.cat((
             self.buy(board).squeeze(-1), self.buy(own).squeeze(-1),
             self.reserve(board).squeeze(-1), global_policy,
             self.claim(noble).squeeze(-1),
         ), -1).float()
         logits = logits.masked_fill(~mask.bool(), -1e9)
+        if self.config.arch_version == 4:
+            win_logits = winner_probabilities(self.winner(g),live,self.winner_membership)
+            value = (win_logits.softmax(-1)[:,:,None] * self.winner_shares.float()[None]).sum(1)
+            turn_logits, margin_logits = self.turn_head(g).float(), self.margin_head(g).float()
+            turn_bins = torch.cat((torch.arange(33,device=obs.device,dtype=torch.float32),g.new_tensor([48.]).float()))
+            turns = (turn_logits.softmax(-1)*turn_bins).sum(-1)
+            margin = (margin_logits.softmax(-1)*torch.arange(-24,25,device=obs.device)).sum(-1)
+            result = logits,value.float(),turns,margin
+            if ownership or dense:
+                valid = F.pad(live,(0,1),value=True)
+                card_valid = torch.cat((live,live,valid[:,4:]),-1)
+                result = (*result,self.card_ownership(board).float().masked_fill(~card_valid[:,None],-1e9),
+                          self.noble_ownership(noble).float().masked_fill(~valid[:,None],-1e9))
+            if dense:
+                result = (*result,win_logits,turn_logits,margin_logits,self.action_q(out),
+                          self.short_value(g).float().masked_fill(~live,-1e9),self.opp_policy(out,opponent=True))
+            return result
         value_logits = self.value(torch.cat((players, g[:, None, :].expand(-1, 4, -1)), -1)).squeeze(-1).float()
         value_logits = value_logits.masked_fill(~live, -1e9)
         value = value_logits.softmax(-1)

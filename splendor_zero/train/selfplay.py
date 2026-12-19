@@ -21,19 +21,21 @@ def seeds(rng, n):
 
 def selfplay(model, replay, rng, device, *, games=256, players=2, fast=16, full=128,
              full_prob=0.25, mode="gumbel", limit=200, bf16=False, config=SearchConfig(),
-             double_buffer=False, pool_slots=0, evaluator=None, on_admit=None):
+             double_buffer=False, pool_slots=0, evaluator=None, on_admit=None, endgame_cert=False):
     if evaluator is None:
         if pool_slots and double_buffer:
             evaluator = PipelineEvaluator(model, device, bf16, (min(games, pool_slots)+1)//2)
         else:
             evaluator = LeafEvaluator(model, device, bf16, min(games, pool_slots) if pool_slots else games)
+    if replay.dense and not pool_slots:
+        raise ValueError('v4 dense replay requires continuous pools')
     if on_admit is not None and not pool_slots:
         raise ValueError('streaming admission requires continuous pools')
     profile = getattr(evaluator, 'profile', {}).copy()
     before = (evaluator.eval_rows, evaluator.requests, evaluator.padded_rows)
     if pool_slots:
         result = collect(model, replay, seeds(rng, games), players, fast, full, full_prob,
-                         mode, limit, config, pool_slots, evaluator, double_buffer, on_admit)
+                         mode, limit, config, pool_slots, evaluator, double_buffer, on_admit, endgame_cert)
     else:
         with ThreadPoolExecutor(max_workers=1) if double_buffer else nullcontext() as executor:
             result = _selfplay(model, replay, rng, device, games, players, fast, full,

@@ -101,10 +101,11 @@ def test_async_learner_credit_and_frozen_actor():
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="local CUDA graph validation")
-def test_cuda_static_graph_reads_new_weights_and_tail():
+@pytest.mark.parametrize("arch",[3,4])
+def test_cuda_static_graph_reads_new_weights_and_tail(arch):
     device = torch.device("cuda")
     torch.manual_seed(7)
-    model = SetAttention(ModelConfig(32,1,4,3)).to(device).eval().requires_grad_(False)
+    model = SetAttention(ModelConfig(32,1,4,arch)).to(device).eval().requires_grad_(False)
     evaluator = PipelineEvaluator(model,device,True,4,compile=True)
     rows,masks = GameBatch(2,[7,8])._native.observations()
 
@@ -126,7 +127,7 @@ def test_cuda_static_graph_reads_new_weights_and_tail():
     old = check(2)
     graphs = [b.graph for b in evaluator.buffers]
     torch.manual_seed(8)
-    updated = SetAttention(ModelConfig(32,1,4,3)).to(device)
+    updated = SetAttention(ModelConfig(32,1,4,arch)).to(device)
     model.load_state_dict(updated.state_dict())
     new = check(1)
     assert all(not torch.equal(a[:1],b) for a,b in zip(old,new))

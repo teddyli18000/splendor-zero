@@ -7,7 +7,7 @@ from splendor_zero import _engine
 
 
 def collect(model, replay, game_seeds, players, fast, full, full_prob,
-            mode, limit, config, slots, evaluator, double_buffer=False, on_admit=None):
+            mode, limit, config, slots, evaluator, double_buffer=False, on_admit=None, endgame_cert=False):
     model.eval()
     games = len(game_seeds)
     sides = 2 if double_buffer and min(slots, games) >= 2 else 1
@@ -16,7 +16,7 @@ def collect(model, replay, game_seeds, players, fast, full, full_prob,
                                   (fast, full, full_prob), limit, mode,
                                   (config.c_visit, config.c_scale, config.q_norm,
                                    config.max_considered_fast, config.max_considered_full,
-                                   config.gumbel_scale), config.crn, replay.ownership)
+                                   config.gumbel_scale), config.crn, replay.ownership, replay.dense, endgame_cert)
              for i in range(sides)]
     completed = truncated = samples = full_samples = decisions = turns = 0
     entropy_sum = kl_sum = 0.
