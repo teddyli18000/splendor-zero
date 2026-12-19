@@ -13,6 +13,7 @@ pub type Values = [f32; 4];
 pub enum Mode {
     Gumbel,
     Puct,
+    Bifv,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -59,7 +60,48 @@ fn softmax(xs: &[f32]) -> Vec<f32> {
     ys
 }
 
+fn bifv_c(n: f32, actions: usize, root_progress: Option<f32>) -> f32 {
+    (1.25 + 0.25 * (n / 19652.).ln_1p())
+        * (1. + 0.05 * (actions as f32).ln())
+        * 1.25
+        * root_progress.map_or(1., |t| 1. + 0.20 * (1. - t.clamp(0., 1.)))
+}
+
+fn bifv_fpu(value: f32, prior: f32, n: f32) -> f32 {
+    value - (1. - prior).sqrt() * (0.05 + 0.20 * n / (100. + n))
+}
+
+pub(crate) fn bifv_score(visits: u64, sum: f64) -> f64 {
+    visits as f64 + 0.1 * sum / visits.max(1) as f64
+}
+
+impl Edge {
+    fn final_score(&self) -> f64 {
+        // Centering Q changes every score by the same constant.
+        bifv_score(self.visits.into(), self.sum.into())
+    }
+}
+
 impl Node {
+    fn bifv(&self, progress: Option<f32>) -> usize {
+        let n = self.edges.iter().map(|e| e.visits).sum::<u32>() as f32;
+        let c = bifv_c(n, self.edges.len(), progress) * (1. + n).sqrt();
+        self.edges
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let q = if e.visits == 0 {
+                    bifv_fpu(self.value, e.prior, n)
+                } else {
+                    e.sum / e.visits as f32
+                };
+                (i, q + c * e.prior / (1. + e.visits as f32))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap()
+            .0
+    }
+
     fn new(o: &ActorObservation, logits: &Policy, value: f32) -> Self {
         let actions = o.legal_actions();
         let ls: Vec<_> = actions.iter().map(|&a| logits[a as usize]).collect();
@@ -125,6 +167,9 @@ impl Node {
     }
 
     fn select(&self, mode: Mode, config: Config) -> usize {
+        if mode == Mode::Bifv {
+            return self.bifv(None);
+        }
         let n: u32 = self.edges.iter().map(|e| e.visits).sum();
         let scores: Vec<_> = if mode == Mode::Gumbel {
             softmax(&self.improved_logits(config))
@@ -244,7 +289,12 @@ impl Halving {
 
 pub struct Search {
     root: ActorObservation,
-    nodes: HashMap<ActorObservation, Node>,
+    // encode() uses ownership bits, independent of purchase order.
+    ids: HashMap<[u8; crate::game::OBS_SIZE], u32>,
+    nodes: Vec<Node>,
+    hits: u64,
+    lookups: u64,
+    candidate_cap: usize,
     rng: Rng,
     world_seed: Option<u64>,
     mode: Mode,
@@ -253,7 +303,7 @@ pub struct Search {
     completed: u32,
     halving: Option<Halving>,
     pending: Option<ActorObservation>,
-    path: Vec<(ActorObservation, usize)>,
+    path: Path,
 }
 
 impl Search {
@@ -261,7 +311,11 @@ impl Search {
         assert!(budget > 0 && !root.legal_actions().is_empty());
         Self {
             root,
-            nodes: HashMap::new(),
+            ids: HashMap::new(),
+            nodes: Vec::new(),
+            hits: 0,
+            lookups: 0,
+            candidate_cap: ACTION_COUNT,
             rng: Rng(seed),
             world_seed: None,
             mode,
@@ -272,6 +326,25 @@ impl Search {
             pending: None,
             path: Vec::new(),
         }
+    }
+
+    pub fn with_candidate_cap(mut self, cap: usize) -> Self {
+        assert!(cap > 0);
+        self.candidate_cap = cap;
+        self.config.max_considered = cap;
+        self
+    }
+
+    /// Non-root hits and probes; exclude forced root reuse.
+    pub fn dag_stats(&self) -> (u64, u64) {
+        (self.hits, self.lookups)
+    }
+
+    fn lookup(&mut self, key: &[u8; crate::game::OBS_SIZE]) -> Option<u32> {
+        self.lookups += 1;
+        let id = *self.ids.get(key)?;
+        self.hits += 1;
+        Some(id)
     }
 
     pub fn with_crn(mut self, enabled: bool) -> Self {
@@ -310,12 +383,14 @@ impl Search {
             }
             // Select the root action before drawing chance. Each edge's j-th
             // visit sees the same j-th independent world, regardless of queue order.
-            let root_node = &self.nodes[&self.root];
+            let root_node = &self.nodes[0];
             let root_index = if self.mode == Mode::Gumbel {
                 self.halving
                     .as_mut()
                     .unwrap()
                     .next(root_node, self.budget - self.completed)
+            } else if self.mode == Mode::Bifv {
+                root_node.bifv(Some(self.completed as f32 / self.budget as f32))
             } else {
                 root_node.select(self.mode, self.config)
             };
@@ -332,18 +407,24 @@ impl Search {
                     self.backup(values);
                     break;
                 }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    self.path.clear();
+                    return None;
+                }
+                if self.path.is_empty() {
+                    world.apply_legal(self.nodes[0].edges[root_index].action);
+                    self.path.push((0, root_index as u8, self.root.actor as u8));
+                    continue;
+                }
                 let o = world.observation();
-                let Some(node) = self.nodes.get(&o) else {
+                let Some(id) = self.lookup(&o.encode()) else {
                     self.pending = Some(o);
                     return self.pending.clone();
                 };
-                let i = if self.path.is_empty() {
-                    root_index
-                } else {
-                    node.select(self.mode, self.config)
-                };
+                let node = &self.nodes[id as usize];
+                let i = node.select(self.mode, self.config);
                 world.apply_legal(node.edges[i].action);
-                self.path.push((o, i));
+                self.path.push((id, i as u8, o.actor as u8));
             }
         }
         None
@@ -360,21 +441,31 @@ impl Search {
                 0.0
             }
         });
-        let node = Node::new(&o, logits, relative[0]);
+        let mut node = Node::new(&o, logits, relative[0]);
+        if self.nodes.is_empty() && self.mode == Mode::Bifv && node.edges.len() > self.candidate_cap
+        {
+            node.edges.sort_by(|a, b| b.logit.total_cmp(&a.logit));
+            node.edges.truncate(self.candidate_cap);
+            let mass: f32 = node.edges.iter().map(|e| e.prior).sum();
+            for edge in &mut node.edges {
+                edge.prior /= mass;
+            }
+        }
         if self.nodes.is_empty() && self.mode == Mode::Gumbel {
             self.halving = Some(Halving::new(&node, self.budget, &mut self.rng, self.config));
         }
-        self.nodes.insert(o, node);
+        self.ids.insert(o.encode(), self.nodes.len() as u32);
+        self.nodes.push(node);
         if !self.path.is_empty() {
             self.backup(absolute);
         }
     }
 
     fn backup(&mut self, absolute: Values) {
-        for (o, i) in self.path.drain(..) {
-            let edge = &mut self.nodes.get_mut(&o).unwrap().edges[i];
+        for (id, i, seat) in self.path.drain(..) {
+            let edge = &mut self.nodes[id as usize].edges[i as usize];
             edge.visits += 1;
-            edge.sum += absolute[o.actor];
+            edge.sum += absolute[seat as usize];
         }
         self.completed += 1;
     }
@@ -384,7 +475,7 @@ impl Search {
     }
 
     pub(crate) fn root_stats(&self) -> Option<Vec<(u8, u32, f32, f32)>> {
-        self.nodes.get(&self.root).map(|node| {
+        self.nodes.first().map(|node| {
             node.edges
                 .iter()
                 .map(|e| (e.action, e.visits, e.sum, e.prior))
@@ -399,7 +490,7 @@ impl Search {
     }
 
     pub(crate) fn policy_metrics_for(&self, target: &Policy) -> (f32, f32) {
-        let node = &self.nodes[&self.root];
+        let node = &self.nodes[0];
         let max = node
             .edges
             .iter()
@@ -425,9 +516,17 @@ impl Search {
 
     pub fn result(&self) -> (u8, Policy) {
         assert!(self.done());
-        let node = &self.nodes[&self.root];
+        let node = &self.nodes[0];
         let chosen = if self.mode == Mode::Gumbel {
             self.halving.as_ref().unwrap().winner(node)
+        } else if self.mode == Mode::Bifv {
+            (0..node.edges.len())
+                .max_by(|&a, &b| {
+                    node.edges[a]
+                        .final_score()
+                        .total_cmp(&node.edges[b].final_score())
+                })
+                .unwrap()
         } else {
             (0..node.edges.len())
                 .max_by_key(|&i| node.edges[i].visits)
@@ -449,7 +548,7 @@ impl Search {
     }
 }
 
-type Path = Vec<(ActorObservation, usize)>;
+type Path = Vec<(u32, u8, u8)>; // node, edge, absolute seat
 
 /// Exact-order Gumbel prefetch. Distinct root edges in one halving wave
 /// may run together only if their non-root node dependencies are disjoint.
@@ -485,7 +584,8 @@ impl WaveSearch {
             self.pending.push((s.root.clone(), Vec::new()));
             return vec![s.root.clone()];
         }
-        let mut occupied = std::collections::HashSet::new();
+        let mut occupied = std::collections::HashSet::<u32>::new();
+        let mut leaves = std::collections::HashSet::new();
         while self.pending.len() < self.width
             && s.completed + (self.pending.len() as u32) < s.budget
         {
@@ -501,7 +601,7 @@ impl WaveSearch {
             }
             let cursor = h.cursor;
             let rng = s.rng.0;
-            let node = &s.nodes[&s.root];
+            let node = &s.nodes[0];
             let root_index = h.next(node, s.budget - s.completed);
             let mut world = if let Some(base) = s.world_seed {
                 let mut chance = Rng(Search::paired_seed(base, node.edges[root_index].visits));
@@ -519,24 +619,30 @@ impl WaveSearch {
                     s.backup(absolute);
                     break;
                 }
-                let o = world.observation();
-                if !path.is_empty() && occupied.contains(&o) {
-                    collision = true;
-                    break;
+                if path.is_empty() {
+                    world.apply_legal(s.nodes[0].edges[root_index].action);
+                    path.push((0, root_index as u8, s.root.actor as u8));
+                    continue;
                 }
-                let Some(node) = s.nodes.get(&o) else {
-                    occupied.insert(o.clone());
-                    occupied.extend(path.iter().skip(1).map(|(o, _)| o.clone()));
+                let o = world.observation();
+                let key = o.encode();
+                let Some(id) = s.lookup(&key) else {
+                    if !leaves.insert(key) {
+                        collision = true;
+                        break;
+                    }
+                    occupied.extend(path.iter().skip(1).map(|&(id, _, _)| id));
                     self.pending.push((o, path));
                     break;
                 };
-                let i = if path.is_empty() {
-                    root_index
-                } else {
-                    node.select(s.mode, s.config)
-                };
+                if occupied.contains(&id) {
+                    collision = true;
+                    break;
+                }
+                let node = &s.nodes[id as usize];
+                let i = node.select(s.mode, s.config);
                 world.apply_legal(node.edges[i].action);
-                path.push((o, i));
+                path.push((id, i as u8, o.actor as u8));
             }
             if collision {
                 // No reduction can have occurred with pending leaves. Restore
@@ -560,7 +666,7 @@ impl WaveSearch {
 
     pub(crate) fn partial_choice(&self, locked_only: bool) -> Option<(u8, u64)> {
         let s = &self.inner;
-        let node = s.nodes.get(&s.root)?;
+        let node = s.nodes.first()?;
         if locked_only && !s.done() {
             return None;
         }
@@ -575,8 +681,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn canonical_key_and_reuse() {
+        let mut o = WorldState::new(2, 7).observation();
+        o.players[0].bought = vec![2, 3];
+        let key: [u8; 494] = o.encode();
+        o.players[0].bought.reverse();
+        assert_eq!(key, o.encode());
+        let mut search = Search::new(o, 1, Mode::Bifv, 3, Config::default());
+        search.request().unwrap();
+        search.accept(&[0.; ACTION_COUNT], [0.5; 4]);
+        assert_eq!(search.lookup(&key), Some(0));
+        assert_eq!(search.dag_stats(), (1, 1));
+    }
+
+    #[test]
+    fn bifv_formula_and_choice() {
+        let c = (1.25 + 0.25 * 2f32.ln()) * (1. + 0.05 * 20f32.ln()) * 1.25;
+        for (progress, factor) in [
+            (None, 1.),
+            (Some(0.), 1.2),
+            (Some(0.5), 1.1),
+            (Some(1.), 1.),
+        ] {
+            assert!((bifv_c(19652., 20, progress) - c * factor).abs() < 1e-6);
+        }
+        assert!((bifv_fpu(0.5, 0.75, 0.) - 0.475).abs() < 1e-6);
+        assert!((bifv_fpu(0.5, 0.75, 100.) - 0.425).abs() < 1e-6);
+        let o = WorldState::new(2, 7).observation();
+        let mut s = Search::new(o, 2, Mode::Bifv, 1, Config::default()).with_candidate_cap(2);
+        assert!(s.request_until(Some(Instant::now())).is_none());
+        s.request().unwrap();
+        s.accept(&[0.; ACTION_COUNT], [0.5; 4]);
+        assert_eq!(s.nodes[0].edges.len(), 2);
+        s.completed = 2;
+        for e in &mut s.nodes[0].edges {
+            e.visits = 1;
+        }
+        s.nodes[0].edges[0].sum = 0.8;
+        s.nodes[0].edges[1].sum = 0.2;
+        assert_eq!(s.result().0, s.nodes[0].edges[0].action);
+        assert!((s.nodes[0].edges[0].final_score() - 1.08).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bifv_full_coverage() {
+        let o = WorldState::new(2, 7).observation();
+        let count = o.legal_actions().len();
+        assert!(count > 16);
+        let mut s = Search::new(o, 512, Mode::Bifv, 1, Config::default());
+        while s.request().is_some() {
+            s.accept(&[0.; ACTION_COUNT], [0.5, 0.5, 0., 0.]);
+        }
+        assert_eq!(s.nodes[0].edges.len(), count);
+        assert!(s.nodes[0].edges.iter().all(|e| e.visits > 0));
+        let (hits, probes) = s.dag_stats();
+        assert!(hits > 0 && hits < probes);
+    }
+
+    #[test]
     fn budgets_and_targets() {
-        for mode in [Mode::Gumbel, Mode::Puct] {
+        for mode in [Mode::Gumbel, Mode::Puct, Mode::Bifv] {
             for budget in [1, 3, 16, 33, 128] {
                 let o = WorldState::new(2, 12).observation();
                 let mut search = Search::new(o.clone(), budget, mode, 44, Config::default());
@@ -588,7 +752,7 @@ mod tests {
                 assert!(o.legal_actions().contains(&a));
                 assert!((p.iter().sum::<f32>() - 1.0).abs() < 1e-5);
                 assert_eq!(
-                    search.nodes[&o].edges.iter().map(|e| e.visits).sum::<u32>(),
+                    search.nodes[0].edges.iter().map(|e| e.visits).sum::<u32>(),
                     budget
                 );
                 for (i, x) in p.iter().enumerate() {
@@ -611,7 +775,7 @@ mod tests {
         let relative = [0.1, 0.2, 0.7, 0.0];
         let expected = relative[(o.actor + 3 - leaf.actor) % 3];
         s.accept(&[0.0; ACTION_COUNT], relative);
-        let node = &s.nodes[&o];
+        let node = &s.nodes[0];
         assert!((node.edges.iter().map(|e| e.sum).sum::<f32>() - expected).abs() < 1e-6);
         let logits = node.improved_logits(Config::default());
         assert!(logits.iter().all(|x| x.is_finite()));
@@ -696,7 +860,7 @@ mod crn_tests {
         let b = WorldState::determinize(&obs, &mut Rng(9));
         assert_ne!(a, b);
         assert_eq!(a.observation(), b.observation());
-        for mode in [Mode::Gumbel, Mode::Puct] {
+        for mode in [Mode::Gumbel, Mode::Puct, Mode::Bifv] {
             let mut a =
                 Search::new(a.observation(), 17, mode, 42, Config::default()).with_crn(true);
             let mut b =
@@ -796,5 +960,33 @@ mod wave_tests {
             }
         }
         assert!(batched);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "local CPU profile"]
+fn dag_profile() {
+    for budget in [128, 512, 1024] {
+        let start = Instant::now();
+        let mut hits = 0u64;
+        let mut queries = 0u64;
+        for seed in 0..128 {
+            let mut search = Search::new(
+                WorldState::new(2, seed).observation(),
+                budget,
+                Mode::Puct,
+                seed,
+                Config::default(),
+            );
+            while search.request().is_some() {
+                search.accept(&[0.; ACTION_COUNT], [0.5, 0.5, 0., 0.]);
+            }
+            std::hint::black_box(search.result());
+            let (h, q) = search.dag_stats();
+            hits += h;
+            queries += q;
+        }
+        println!("{budget} {:?} {hits}/{queries}", start.elapsed());
     }
 }

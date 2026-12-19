@@ -36,6 +36,14 @@ class Deployment:
     def choose(self, decision, rng):
         return self.agent.choose(decision.obs, decision.mask)
 
+    @property
+    def dag_hits(self):
+        return self.agent.dag_hits
+
+    @property
+    def dag_lookups(self):
+        return self.agent.dag_lookups
+
 
 def digest(path):
     with Path(path).open("rb") as stream:
@@ -65,10 +73,13 @@ def add_side(parser, side):
     add("c-scale", type=float, default=0.5)
     add("q-norm", choices=("none", "minmax"), default="none")
     add("gumbel-scale", type=float, default=0.)
-    add("search", choices=("puct", "gumbel"), help="default deploy=puct, neural=gumbel")
+    add("search", choices=("puct", "gumbel", "bifv"), help="default deploy=puct, neural=gumbel")
     add("wave-batch-size", type=int, default=16)
+    add("candidate-cap", type=int, default=None, help="root candidate cap (default: gumbel=16, bifv=unlimited)")
     add("cache-size", type=int, default=16384)
-    add("endgame-cert", action=argparse.BooleanOptionalAction, default=None)
+    parser.add_argument(f"--endgame-cert-{side}", f"--endgame-solver-{side}",
+                        dest=f"endgame_cert_{side}",
+                        action=argparse.BooleanOptionalAction, default=None)
     group = parser.add_mutually_exclusive_group()
     group.add_argument(f"--plugin-cmd-{side}")
     group.add_argument(f"--plugin-arg-{side}", action="append",
@@ -107,21 +118,27 @@ def build(args, side, stack):
         if bf16 and (device != "cuda" or onnx is not None):
             raise ValueError("BF16 requires a CUDA PyTorch checkpoint")
         endgame = val("endgame_cert")
-        endgame = (kind == "deploy") if endgame is None else endgame
+        endgame = (args.endgame_solver or kind == "deploy") if endgame is None else endgame
         config.update(sims=sims, device=device, bf16=bf16, crn=val("crn"),
                       c_scale=c_scale, q_norm=val("q_norm"), endgame_cert=endgame,
                       checkpoint=str(checkpoint or onnx), checkpoint_sha256=digest(checkpoint or onnx))
         mode = val("search") or ("gumbel" if kind == "neural" else "puct")
-        wave, cache = val("wave_batch_size"), val("cache_size")
+        wave, cache, candidate_cap = val("wave_batch_size"), val("cache_size"), val("candidate_cap")
         if wave < 1 or cache < 0:
             raise ValueError("invalid wave/cache size")
-        if mode == "puct" and gumbel != 0:
+        if candidate_cap is not None and candidate_cap < 1:
+            raise ValueError("invalid candidate cap")
+        if mode != "gumbel" and gumbel != 0:
             raise ValueError("gumbel-scale requires Gumbel search")
-        config.update(search=mode, wave_batch_size=wave, cache_size=cache, gumbel_scale=gumbel)
+        if mode == "puct" and candidate_cap is not None:
+            raise ValueError("candidate-cap requires Gumbel or BIFV search")
+        config.update(search=mode, wave_batch_size=wave, candidate_cap=candidate_cap,
+                      cache_size=cache, gumbel_scale=gumbel)
         if kind == "neural":
             agent = Neural(load_checkpoint(checkpoint, device), torch.device(device), sims,
                            mode, bf16, SearchConfig(c_scale=c_scale, q_norm=val("q_norm"),
-                           gumbel_scale=gumbel, crn=val("crn")), endgame, wave, cache)
+                           gumbel_scale=gumbel, crn=val("crn"), candidate_cap=candidate_cap),
+                           endgame, wave, cache)
         else:
             seconds, trees = val("seconds"), val("trees")
             if not math.isfinite(seconds) or seconds <= 0 or trees < 1:
@@ -129,7 +146,8 @@ def build(args, side, stack):
             options = dict(seconds=seconds, safety=min(.05, seconds/10), trees=trees,
                            sims_per_tree=sims, crn=val("crn"), endgame=endgame,
                            c_scale=c_scale, q_norm=val("q_norm"), search=mode,
-                           wave_batch_size=wave, cache_size=cache, gumbel_scale=gumbel)
+                           wave_batch_size=wave, cache_size=cache, gumbel_scale=gumbel,
+                           candidate_cap=candidate_cap)
             if onnx:
                 provider = "CUDAExecutionProvider" if device == "cuda" else "CPUExecutionProvider"
                 agent = SplendorAgent.from_onnx(onnx, provider=provider, **options)
@@ -139,7 +157,7 @@ def build(args, side, stack):
                 config.update(format="pytorch")
             agent = Deployment(agent)
             config.update(seconds=seconds, trees=trees,
-                          sims_kind="per-tree maximum" if mode == "puct" else "single tree total cap = trees * sims")
+                          sims_kind="single tree total cap = trees * sims" if mode == "gumbel" else "per-tree maximum")
     return agent, config
 
 
@@ -180,11 +198,16 @@ def scoreboard(report):
     for key in report["action_profile"]["A"]:
         lines.append(f"| {key}/game | " +
                      " | ".join(number(report["action_profile"][side][key]) for side in ("A","B"))+" |")
+    if report.get("dag_telemetry") and any(report["dag_telemetry"].get(s) for s in ("A", "B")):
+        lines.append("| DAG hit rate | " +
+                     " | ".join(number((report["dag_telemetry"].get(side) or {}).get("hit_rate")) for side in ("A", "B")) + " |")
     return "\n".join(lines)+"\n"
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--endgame-solver", action="store_true",
+                        help="enable race proofs for both neural sides unless overridden per side")
     for side in ("a", "b"):
         add_side(parser, side)
     parser.add_argument("--pairs", type=int, default=32)

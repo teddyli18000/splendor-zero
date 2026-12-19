@@ -17,6 +17,7 @@ type Requests = (Vec<usize>, Py<PyBytes>, Py<PyBytes>);
 pub struct SearchBatch {
     searches: Vec<Search>,
     pending: Vec<usize>,
+    mode: Mode,
 }
 
 impl SearchBatch {
@@ -31,6 +32,7 @@ impl SearchBatch {
         let mode = match mode {
             "gumbel" => Mode::Gumbel,
             "puct" => Mode::Puct,
+            "bifv" => Mode::Bifv,
             _ => return Err(PyValueError::new_err("unknown search mode")),
         };
         if roots.len() != budgets.len()
@@ -48,7 +50,15 @@ impl SearchBatch {
                     "none".to_owned(),
                     budgets
                         .iter()
-                        .map(|&b| if b <= 16 { 8 } else { 16 })
+                        .map(|&b| {
+                            if mode == Mode::Bifv {
+                                ACTION_COUNT
+                            } else if b <= 16 {
+                                8
+                            } else {
+                                16
+                            }
+                        })
                         .collect(),
                     1.0,
                 )
@@ -69,7 +79,7 @@ impl SearchBatch {
                 .zip(seeds)
                 .zip(max_considered)
                 .map(|(((o, b), s), m)| {
-                    Search::new(
+                    let mut search = Search::new(
                         o,
                         b,
                         mode,
@@ -82,10 +92,15 @@ impl SearchBatch {
                             gumbel_scale,
                         },
                     )
-                    .with_crn(crn)
+                    .with_crn(crn);
+                    if mode == Mode::Bifv {
+                        search = search.with_candidate_cap(m);
+                    }
+                    search
                 })
                 .collect(),
             pending: Vec::new(),
+            mode,
         })
     }
 }
@@ -159,7 +174,7 @@ impl SearchBatch {
         Ok(())
     }
 
-    /// Aggregate completed root visits across independent PUCT trees.
+    /// Aggregate completed root visits across independent PUCT/BIFV trees.
     /// Pending leaves are deliberately excluded; useful even before full budget.
     #[pyo3(signature = (locked_only=false))]
     fn partial_choice(&self, locked_only: bool) -> Option<(u8, u64)> {
@@ -178,11 +193,26 @@ impl SearchBatch {
                 }
             }
         }
+        let total_visits: u64 = visits.iter().sum();
+        if self.mode == Mode::Bifv
+            && !locked_only
+            && self.searches.len() == 1
+            && self.searches[0].done()
+        {
+            return Some((self.searches[0].result().0, total_visits));
+        }
         let best = (0..ACTION_COUNT).filter(|&i| legal[i]).max_by(|&a, &b| {
-            visits[a]
-                .cmp(&visits[b])
-                .then_with(|| sums[a].total_cmp(&sums[b]))
-                .then_with(|| priors[a].total_cmp(&priors[b]))
+            if self.mode == Mode::Bifv {
+                let score = |i: usize| crate::mcts::bifv_score(visits[i], sums[i]);
+                score(a)
+                    .total_cmp(&score(b))
+                    .then_with(|| priors[a].total_cmp(&priors[b]))
+            } else {
+                visits[a]
+                    .cmp(&visits[b])
+                    .then_with(|| sums[a].total_cmp(&sums[b]))
+                    .then_with(|| priors[a].total_cmp(&priors[b]))
+            }
         })?;
         if locked_only {
             let second = (0..ACTION_COUNT)
@@ -195,7 +225,16 @@ impl SearchBatch {
                 return None;
             }
         }
-        Some((best as u8, visits.iter().sum()))
+        Some((best as u8, total_visits))
+    }
+
+    fn dag_stats(&self) -> (u64, u64) {
+        self.searches
+            .iter()
+            .fold((0u64, 0u64), |(hits, lookups), s| {
+                let (h, l) = s.dag_stats();
+                (hits + h, lookups + l)
+            })
     }
 
     fn policy_metrics(&self) -> PyResult<Vec<(f32, f32)>> {
@@ -320,6 +359,10 @@ impl WaveBatch {
     #[pyo3(signature = (locked_only=false))]
     fn partial_choice(&self, locked_only: bool) -> Option<(u8, u64)> {
         self.search.partial_choice(locked_only)
+    }
+
+    fn dag_stats(&self) -> (u64, u64) {
+        self.search.inner.dag_stats()
     }
 
     fn results(&self, py: Python<'_>) -> PyResult<(Vec<u8>, Py<PyBytes>)> {
